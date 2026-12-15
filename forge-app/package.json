@@ -4,6 +4,11 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "@forge/api": "^5.0.0"
+    "@forge/api": "^5.0.0",
+    "@forge/bridge": "^7.5.0",
+    "@forge/kvs": "^2.1.4",
+    "@forge/react": "^12.6.1",
+    "@forge/resolver": "^2.0.2",
+    "react": "^18.3.1"
   }
 }

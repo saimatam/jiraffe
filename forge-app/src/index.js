@@ -1,4 +1,5 @@
 import api, { route } from '@forge/api';
+import { resolveToken } from './tokens.js';
 
 // Things that need the user's attention. Each rule is a JQL query run for the given account.
 const RULES = [
@@ -26,18 +27,13 @@ const header = (req, name) => {
 };
 
 export const feed = async (req) => {
-  const secret = process.env.TRAY_SECRET;
-  if (!secret || header(req, 'x-jiraffe-secret') !== secret) {
-    return json(401, { error: 'unauthorized' });
-  }
-  const accountId = header(req, 'x-jiraffe-account');
-  if (!accountId || !/^[A-Za-z0-9:_-]+$/.test(accountId)) {
-    return json(400, { error: 'missing or invalid x-jiraffe-account header' });
-  }
+  const auth = header(req, 'authorization') ?? '';
+  const accountId = await resolveToken(auth.replace(/^Bearer\s+/i, ''));
+  if (!accountId) return json(401, { error: 'not signed in' });
 
   const items = new Map();
   for (const rule of RULES) {
-    const res = await api.asApp().requestJira(route`/rest/api/3/search/jql`, {
+    const res = await api.asUser(accountId).requestJira(route`/rest/api/3/search/jql`, {
       method: 'POST',
       headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -63,5 +59,7 @@ export const feed = async (req) => {
       });
     }
   }
-  return json(200, { items: [...items.values()] });
+  const info = await api.asApp().requestJira(route`/rest/api/3/serverInfo`);
+  const site = info.ok ? (await info.json()).baseUrl : null;
+  return json(200, { site, items: [...items.values()] });
 };

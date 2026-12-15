@@ -1,9 +1,0 @@
-# Copy to ~/.config/jiraffe/config.toml (macOS: ~/Library/Application Support/jiraffe/config.toml)
-site_url = "https://one-atlas-eiee.atlassian.net"
-# Printed by: forge webtrigger  (choose the attention-feed trigger)
-feed_url = "https://xxxx.hello.atlassian-dev.net/x1/xxxx"
-# Must match: forge variables set --encrypt TRAY_SECRET <value>
-secret = "change-me"
-# Your Atlassian account id (Profile URL: .../people/<accountId>)
-account_id = "557058:xxxxxxxx"
-poll_seconds = 120

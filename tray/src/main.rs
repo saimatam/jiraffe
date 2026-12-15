@@ -1,115 +1,154 @@
 //! Jiraffe: a system-tray utility that alerts you only when Atlassian items need attention.
 //! Cross-platform (macOS now, Windows later) via tao + tray-icon + notify-rust.
+//!
+//! Sign-in: in Jira open Apps > Jiraffe, create a pairing code, copy it, then choose
+//! "Sign in" in the tray menu. The code holds the feed URL and a per-user token, which is
+//! stored in the OS keychain (macOS Keychain / Windows Credential Manager).
 
-use serde::Deserialize;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIconBuilder};
 
-#[derive(Deserialize, Clone)]
-struct Config {
-    site_url: String,
-    feed_url: String,
-    secret: String,
-    account_id: String,
-    #[serde(default = "default_poll")]
-    poll_seconds: u64,
-}
-fn default_poll() -> u64 { 120 }
+const POLL: Duration = Duration::from_secs(120);
+const KEYCHAIN_SERVICE: &str = "com.jiraffe.tray";
+const KEYCHAIN_USER: &str = "pairing";
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone)]
+struct Creds { feed: String, token: String }
+
+#[derive(Deserialize, Clone)]
 struct Item { id: String, reason: String, key: String, summary: String }
 
 #[derive(Deserialize)]
-struct Feed { items: Vec<Item> }
+struct Feed { site: Option<String>, items: Vec<Item> }
 
-enum UserEvent { Items(Vec<Item>), Error(String), Menu(MenuEvent) }
+enum FetchError { SignedOut, Other(String) }
 
-fn config_path() -> std::path::PathBuf {
-    dirs::config_dir().expect("no config dir").join("jiraffe").join("config.toml")
+enum UserEvent { Feed(Feed), SignedOut, Error(String), Menu(MenuEvent) }
+
+// ---- credentials -----------------------------------------------------------------------
+
+fn keychain() -> keyring::Entry { keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_USER).expect("keychain") }
+
+fn load_creds() -> Option<Creds> {
+    keychain().get_password().ok().and_then(|s| serde_json::from_str(&s).ok())
 }
 
-fn load_config() -> Result<Config, String> {
-    let p = config_path();
-    let s = std::fs::read_to_string(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
-    toml::from_str(&s).map_err(|e| format!("parse {}: {e}", p.display()))
+fn save_creds(c: &Creds) -> Result<(), String> {
+    keychain().set_password(&serde_json::to_string(c).unwrap()).map_err(|e| e.to_string())
 }
 
-fn fetch(cfg: &Config) -> Result<Vec<Item>, String> {
-    let resp = ureq::get(&cfg.feed_url)
-        .set("x-jiraffe-secret", &cfg.secret)
-        .set("x-jiraffe-account", &cfg.account_id)
-        .timeout(Duration::from_secs(30))
-        .call()
-        .map_err(|e| e.to_string())?;
-    resp.into_json::<Feed>().map(|f| f.items).map_err(|e| e.to_string())
+fn clear_creds() { let _ = keychain().delete_credential(); }
+
+/// Parses a pairing code of the form `jiraffe:<base64url(json {feed, token})>`.
+fn parse_pairing_code(code: &str) -> Result<Creds, String> {
+    let body = code.trim().strip_prefix("jiraffe:").ok_or("The clipboard doesn't contain a Jiraffe pairing code.")?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body).map_err(|_| "The pairing code is damaged.")?;
+    let c: Creds = serde_json::from_slice(&bytes).map_err(|_| "The pairing code is damaged.")?;
+    if !c.feed.starts_with("https://") || !c.token.starts_with("jrf_") { return Err("The pairing code is invalid.".into()); }
+    Ok(c)
 }
+
+// ---- polling ---------------------------------------------------------------------------
+
+fn fetch(c: &Creds) -> Result<Feed, FetchError> {
+    match ureq::get(&c.feed).set("Authorization", &format!("Bearer {}", c.token)).timeout(Duration::from_secs(30)).call() {
+        Ok(r) => r.into_json::<Feed>().map_err(|e| FetchError::Other(e.to_string())),
+        Err(ureq::Error::Status(401, _)) => Err(FetchError::SignedOut),
+        Err(e) => Err(FetchError::Other(e.to_string())),
+    }
+}
+
+fn spawn_poller(creds: Arc<Mutex<Option<Creds>>>, proxy: EventLoopProxy<UserEvent>) -> mpsc::Sender<()> {
+    let (wake, rx) = mpsc::channel::<()>();
+    std::thread::spawn(move || loop {
+        let current = creds.lock().unwrap().clone();
+        let ev = match current {
+            None => UserEvent::SignedOut,
+            Some(c) => match fetch(&c) {
+                Ok(f) => UserEvent::Feed(f),
+                Err(FetchError::SignedOut) => UserEvent::SignedOut,
+                Err(FetchError::Other(e)) => UserEvent::Error(e),
+            },
+        };
+        if proxy.send_event(ev).is_err() { break; }
+        match rx.recv_timeout(POLL) { Err(RecvTimeoutError::Disconnected) => break, _ => {} }
+    });
+    wake
+}
+
+// ---- icon ------------------------------------------------------------------------------
+
+// Yellow giraffe icon, generated by assets/make_icon.py.
+const GIRAFFE_PNG: &[u8] = include_bytes!("../assets/giraffe-tray.png");
 
 fn icon(alert: bool) -> Icon {
-    // Simple generated 32x32 dot: grey when quiet, orange when attention needed.
-    let (r, g, b) = if alert { (240, 120, 20) } else { (140, 140, 140) };
-    let n = 32u32;
-    let mut px = Vec::with_capacity((n * n * 4) as usize);
-    for y in 0..n {
-        for x in 0..n {
-            let (dx, dy) = (x as i32 - 16, y as i32 - 16);
-            let a = if dx * dx + dy * dy <= 13 * 13 { 255 } else { 0 };
-            px.extend_from_slice(&[r, g, b, a]);
+    let mut img = image::load_from_memory(GIRAFFE_PNG).expect("icon png").into_rgba8();
+    let (w, h) = img.dimensions();
+    if alert {
+        // Red badge with a black ring in the top-left corner when attention is needed.
+        let (cx, cy, r) = (w as f32 * 0.2, h as f32 * 0.2, w as f32 * 0.19);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+            if d <= r - 2.5 { *p = image::Rgba([230, 30, 30, 255]); }
+            else if d <= r { *p = image::Rgba([0, 0, 0, 255]); }
         }
     }
-    Icon::from_rgba(px, n, n).unwrap()
+    Icon::from_rgba(img.into_raw(), w, h).unwrap()
 }
 
-fn main() {
-    let cfg = match load_config() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("{e}\nSee tray/config.example.toml");
-            std::process::exit(1);
-        }
-    };
+// ---- app -------------------------------------------------------------------------------
 
+fn main() {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     #[cfg(target_os = "macos")]
     {
         use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
         let mut el = event_loop;
         el.set_activation_policy(ActivationPolicy::Accessory); // no Dock icon
-        run(el, cfg);
+        run(el);
     }
     #[cfg(not(target_os = "macos"))]
-    run(event_loop, cfg);
+    run(event_loop);
 }
 
-fn run(event_loop: tao::event_loop::EventLoop<UserEvent>, cfg: Config) {
+struct Ids { quit: MenuId, sign_in: MenuId, sign_out: MenuId }
+
+fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
     let proxy = event_loop.create_proxy();
     MenuEvent::set_event_handler(Some({
         let p = proxy.clone();
         move |e| { let _ = p.send_event(UserEvent::Menu(e)); }
     }));
 
-    // Poller thread.
-    {
-        let cfg = cfg.clone();
-        let p = proxy.clone();
-        std::thread::spawn(move || loop {
-            let ev = match fetch(&cfg) { Ok(i) => UserEvent::Items(i), Err(e) => UserEvent::Error(e) };
-            if p.send_event(ev).is_err() { break; }
-            std::thread::sleep(Duration::from_secs(cfg.poll_seconds.max(30)));
-        });
-    }
+    let creds = Arc::new(Mutex::new(load_creds()));
+    let wake = spawn_poller(creds.clone(), proxy.clone());
+
+    let quit = MenuItem::new("Quit Jiraffe", true, None);
+    let sign_in = MenuItem::new("Sign in (paste pairing code)", true, None);
+    let sign_out = MenuItem::new("Sign out", true, None);
+    let ids = Ids { quit: quit.id().clone(), sign_in: sign_in.id().clone(), sign_out: sign_out.id().clone() };
 
     let mut tray = None;
     let mut seen: HashSet<String> = HashSet::new();
     let mut first = true;
-    let mut links: Vec<(tray_icon::menu::MenuId, String)> = vec![];
-    let quit = MenuItem::new("Quit Jiraffe", true, None);
-    let quit_id = quit.id().clone();
+    let mut links: Vec<(MenuId, String)> = vec![];
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
+        let set_menu = |tray: &Option<tray_icon::TrayIcon>, menu: Menu, alert: bool, tip: String| {
+            if let Some(t) = tray {
+                t.set_menu(Some(Box::new(menu)));
+                let _ = t.set_icon(Some(icon(alert)));
+                let _ = t.set_tooltip(Some(tip));
+            }
+        };
         match event {
             tao::event::Event::NewEvents(tao::event::StartCause::Init) => {
                 let menu = Menu::new();
@@ -117,8 +156,20 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>, cfg: Config) {
                 tray = Some(TrayIconBuilder::new().with_menu(Box::new(menu)).with_icon(icon(false))
                     .with_tooltip("Jiraffe").build().expect("tray"));
             }
-            tao::event::Event::UserEvent(UserEvent::Items(items)) => {
-                // Notify only for items not seen before (skip the initial batch flood: summarise it).
+            tao::event::Event::UserEvent(UserEvent::SignedOut) => {
+                let menu = Menu::new();
+                let _ = menu.append_items(&[
+                    &MenuItem::new("Not signed in", false, None),
+                    &MenuItem::new("In Jira: Apps → Jiraffe → Create pairing code", false, None),
+                    &sign_in, &PredefinedMenuItem::separator(), &quit,
+                ]);
+                links.clear();
+                set_menu(&tray, menu, false, "Jiraffe: not signed in".into());
+            }
+            tao::event::Event::UserEvent(UserEvent::Feed(feed)) => {
+                let items = feed.items;
+                let site = feed.site.unwrap_or_default();
+                // Notify only for items not seen before; summarise the first batch.
                 let fresh: Vec<&Item> = items.iter().filter(|i| !seen.contains(&i.id)).collect();
                 if first && !fresh.is_empty() {
                     notify("Jiraffe", &format!("{} item(s) need your attention", fresh.len()));
@@ -136,7 +187,7 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>, cfg: Config) {
                     let mut groups: Vec<(String, Submenu)> = vec![];
                     for i in &items {
                         let mi = MenuItem::new(format!("{}  {}", i.key, truncate(&i.summary, 60)), true, None);
-                        links.push((mi.id().clone(), format!("{}/browse/{}", cfg.site_url.trim_end_matches('/'), i.key)));
+                        links.push((mi.id().clone(), format!("{}/browse/{}", site.trim_end_matches('/'), i.key)));
                         match groups.iter().find(|(r, _)| r == &i.reason) {
                             Some((_, s)) => { let _ = s.append(&mi); }
                             None => { let s = Submenu::new(&i.reason, true); let _ = s.append(&mi); groups.push((i.reason.clone(), s)); }
@@ -148,20 +199,36 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>, cfg: Config) {
                         let _ = menu.append(s);
                     }
                 }
-                let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &quit]);
-                if let Some(t) = &tray {
-                    t.set_menu(Some(Box::new(menu)));
-                    let _ = t.set_icon(Some(icon(!items.is_empty())));
-                    let _ = t.set_tooltip(Some(format!("Jiraffe: {} item(s)", items.len())));
-                }
+                let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &sign_out, &quit]);
+                set_menu(&tray, menu, !items.is_empty(), format!("Jiraffe: {} item(s)", items.len()));
             }
             tao::event::Event::UserEvent(UserEvent::Error(e)) => {
                 eprintln!("fetch failed: {e}");
-                if let Some(t) = &tray { let _ = t.set_tooltip(Some(format!("Jiraffe: error: {e}"))); }
+                if let Some(t) = &tray { let _ = t.set_tooltip(Some(format!("Jiraffe: can't reach Jira ({e})"))); }
             }
             tao::event::Event::UserEvent(UserEvent::Menu(e)) => {
-                if e.id == quit_id { *control_flow = ControlFlow::Exit; }
-                else if let Some((_, url)) = links.iter().find(|(id, _)| *id == e.id) { let _ = open::that(url); }
+                if e.id == ids.quit {
+                    *control_flow = ControlFlow::Exit;
+                } else if e.id == ids.sign_in {
+                    let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
+                    match parse_pairing_code(&text).and_then(|c| save_creds(&c).map(|_| c)) {
+                        Ok(c) => {
+                            *creds.lock().unwrap() = Some(c);
+                            first = true;
+                            seen.clear();
+                            let _ = arboard::Clipboard::new().and_then(|mut cb| cb.clear()); // don't leave the token on the clipboard
+                            notify("Jiraffe", "Signed in. Checking Jira…");
+                            let _ = wake.send(());
+                        }
+                        Err(msg) => notify("Jiraffe: sign-in failed", &format!("{msg} Copy the code from Jira (Apps → Jiraffe) and try again.")),
+                    }
+                } else if e.id == ids.sign_out {
+                    clear_creds();
+                    *creds.lock().unwrap() = None;
+                    let _ = wake.send(());
+                } else if let Some((_, url)) = links.iter().find(|(id, _)| *id == e.id) {
+                    let _ = open::that(url);
+                }
             }
             _ => {}
         }
