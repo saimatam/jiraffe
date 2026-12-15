@@ -1,0 +1,17 @@
+modules:
+  webtrigger:
+    - key: attention-feed
+      function: feed
+      response:
+        type: dynamic
+  function:
+    - key: feed
+      handler: index.feed
+app:
+  runtime:
+    name: nodejs22.x
+  id: ari:cloud:ecosystem::app/f36243e8-874b-427c-8d20-cb4ae07b05ab
+permissions:
+  scopes:
+    - read:jira-work
+    - read:jira-user

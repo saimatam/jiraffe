@@ -1,0 +1,1 @@
+ WE ARE CREATING A UTILITY THAT WILL RESIDE IN THE SYSTEM TRAY. THIS WILL SIT IN THE SYSTEM TRAY AND CONNECT TO ATLASIAN PRODUCTS AND ALERT THE USER ONLY WHEN THERE ARE ANY THINGS THAT REQUIRE THE USER ATTENTION. Use Rust to develop and we are on a Mac platform. Later we will develop a Windows version also. So if you want to use a common library that is good.

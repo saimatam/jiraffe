@@ -1,0 +1,67 @@
+import api, { route } from '@forge/api';
+
+// Things that need the user's attention. Each rule is a JQL query run for the given account.
+const RULES = [
+  { kind: 'assigned', label: 'Newly assigned to you',
+    jql: (u) => `assignee = "${u}" AND statusCategory != Done AND assignee CHANGED TO "${u}" AFTER -1d` },
+  { kind: 'overdue', label: 'Overdue',
+    jql: (u) => `assignee = "${u}" AND statusCategory != Done AND duedate < now()` },
+  { kind: 'due-soon', label: 'Due within 2 days',
+    jql: (u) => `assignee = "${u}" AND statusCategory != Done AND duedate >= now() AND duedate <= 2d` },
+  { kind: 'blocker', label: 'High priority on you',
+    jql: (u) => `assignee = "${u}" AND statusCategory != Done AND priority in (Highest, High) AND updated >= -1d` },
+  { kind: 'reported-updated', label: 'Your issue was updated',
+    jql: (u) => `reporter = "${u}" AND updated >= -1h AND updatedBy != "${u}"` },
+];
+
+const json = (statusCode, body) => ({
+  statusCode,
+  headers: { 'Content-Type': ['application/json'] },
+  body: JSON.stringify(body),
+});
+
+const header = (req, name) => {
+  const v = req.headers?.[name] ?? req.headers?.[name.toLowerCase()];
+  return Array.isArray(v) ? v[0] : v;
+};
+
+export const feed = async (req) => {
+  const secret = process.env.TRAY_SECRET;
+  if (!secret || header(req, 'x-jiraffe-secret') !== secret) {
+    return json(401, { error: 'unauthorized' });
+  }
+  const accountId = header(req, 'x-jiraffe-account');
+  if (!accountId || !/^[A-Za-z0-9:_-]+$/.test(accountId)) {
+    return json(400, { error: 'missing or invalid x-jiraffe-account header' });
+  }
+
+  const items = new Map();
+  for (const rule of RULES) {
+    const res = await api.asApp().requestJira(route`/rest/api/3/search/jql`, {
+      method: 'POST',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jql: rule.jql(accountId),
+        fields: ['summary', 'updated', 'priority', 'duedate'],
+        maxResults: 20,
+      }),
+    });
+    if (!res.ok) {
+      console.error(`rule ${rule.kind} failed: ${res.status} ${await res.text()}`);
+      continue;
+    }
+    const data = await res.json();
+    for (const issue of data.issues ?? []) {
+      if (items.has(issue.key)) continue; // first (most important) rule wins
+      items.set(issue.key, {
+        id: `${rule.kind}:${issue.key}:${issue.fields.updated}`,
+        kind: rule.kind,
+        reason: rule.label,
+        key: issue.key,
+        summary: issue.fields.summary,
+        updated: issue.fields.updated,
+      });
+    }
+  }
+  return json(200, { items: [...items.values()] });
+};
