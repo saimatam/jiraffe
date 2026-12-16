@@ -26,7 +26,7 @@ fn feed_url() -> String { std::env::var("JIRAFFE_FEED_URL").unwrap_or_else(|_| D
 struct Creds { feed: String, token: String }
 
 #[derive(Deserialize, Clone)]
-struct Item { id: String, reason: String, key: String, summary: String }
+struct Item { id: String, reason: String, key: String, summary: String, #[serde(default)] url: Option<String> }
 
 #[derive(Deserialize)]
 struct Feed { site: Option<String>, items: Vec<Item> }
@@ -222,7 +222,8 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                     let mut groups: Vec<(String, Submenu)> = vec![];
                     for i in &items {
                         let mi = MenuItem::new(format!("{}  {}", i.key, truncate(&i.summary, 60)), true, None);
-                        links.push((mi.id().clone(), format!("{}/browse/{}", site.trim_end_matches('/'), i.key)));
+                        let url = i.url.clone().unwrap_or_else(|| format!("{}/browse/{}", site.trim_end_matches('/'), i.key));
+                        links.push((mi.id().clone(), url));
                         match groups.iter().find(|(r, _)| r == &i.reason) {
                             Some((_, s)) => { let _ = s.append(&mi); }
                             None => { let s = Submenu::new(&i.reason, true); let _ = s.append(&mi); groups.push((i.reason.clone(), s)); }

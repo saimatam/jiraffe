@@ -11,7 +11,14 @@ modules:
       function: feed
       response:
         type: dynamic
+  trigger:
+    - key: jira-mention
+      function: on-mention
+      events:
+        - avi:jira:mentioned:comment
   function:
+    - key: on-mention
+      handler: index.onMention
     - key: feed
       handler: index.feed
     - key: connect-resolver
@@ -29,3 +36,5 @@ permissions:
       allowImpersonation: true
     read:jira-user: {}
     storage:app: {}
+    search:confluence:
+      allowImpersonation: true

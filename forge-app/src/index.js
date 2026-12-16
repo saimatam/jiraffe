@@ -1,6 +1,8 @@
 import api, { route } from '@forge/api';
 import { resolveToken } from './tokens.js';
 import { start, poll } from './signin.js';
+import { jiraMentions } from './mentions.js';
+export { onMention } from './mentions.js';
 
 // Things that need the user's attention. Each rule is a JQL query run for the given account.
 const RULES = [
@@ -31,6 +33,33 @@ const op = (req) => {
   const v = req.queryParameters?.op;
   return Array.isArray(v) ? v[0] : v;
 };
+
+// Confluence pages, blog posts and comments that @mention the user, changed in the last 3 days.
+async function confluenceMentions(accountId, site) {
+  const cql = `mention = "${accountId}" AND type IN (page, blogpost, comment) AND lastmodified >= now("-3d") ORDER BY lastmodified DESC`;
+  const res = await api.asUser(accountId).requestConfluence(
+    route`/wiki/rest/api/search?cql=${cql}&limit=20&expand=content.version`,
+    { headers: { Accept: 'application/json' } },
+  );
+  if (!res.ok) {
+    console.error(`confluence mentions failed: ${res.status} ${await res.text()}`);
+    return [];
+  }
+  const data = await res.json();
+  return (data.results ?? []).filter((r) => r.content).map((r) => {
+    const c = r.content;
+    const isComment = c.type === 'comment';
+    return {
+      id: `mention:${c.id}:${c.version?.number ?? r.lastModified}`,
+      kind: 'mention',
+      reason: 'Mentioned in Confluence',
+      key: isComment ? 'Comment' : (c.type === 'blogpost' ? 'Blog' : 'Page'),
+      summary: (r.title || c.title || '').replace(/@@@(end)?hl@@@/g, ''),
+      updated: r.lastModified,
+      url: site && r.url ? `${site}/wiki${r.url}` : null,
+    };
+  });
+}
 
 export const feed = async (req) => {
   if (req.method === 'POST' && op(req) === 'start') {
@@ -78,5 +107,7 @@ export const feed = async (req) => {
   }
   const info = await api.asApp().requestJira(route`/rest/api/3/serverInfo`);
   const site = info.ok ? (await info.json()).baseUrl : null;
+  for (const m of await jiraMentions(accountId, site)) items.set(m.id, m);
+  for (const m of await confluenceMentions(accountId, site)) items.set(m.id, m);
   return json(200, { site, items: [...items.values()] });
 };
