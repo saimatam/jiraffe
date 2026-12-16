@@ -1,11 +1,10 @@
 //! Jiraffe: a system-tray utility that alerts you only when Atlassian items need attention.
 //! Cross-platform (macOS now, Windows later) via tao + tray-icon + notify-rust.
 //!
-//! Sign-in: in Jira open Apps > Jiraffe, create a pairing code, copy it, then choose
-//! "Sign in" in the tray menu. The code holds the feed URL and a per-user token, which is
-//! stored in the OS keychain (macOS Keychain / Windows Credential Manager).
+//! Sign-in: "Sign in" opens Jira in the browser, where the user logs in the usual way and
+//! approves a short code. Meanwhile the tray polls the Forge app and receives a per-device
+//! token, stored in the OS keychain (macOS Keychain / Windows Credential Manager).
 
-use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -18,6 +17,10 @@ use tray_icon::{Icon, TrayIconBuilder};
 const POLL: Duration = Duration::from_secs(120);
 const KEYCHAIN_SERVICE: &str = "com.jiraffe.tray";
 const KEYCHAIN_USER: &str = "pairing";
+/// The Forge web trigger for this Jira site. Override with JIRAFFE_FEED_URL.
+const DEFAULT_FEED: &str = "https://f36243e8-874b-427c-8d20-cb4ae07b05ab.hello.atlassian-dev.net/x1/91IN7RSEZ-UABV5wcxjLt2bs4-0";
+
+fn feed_url() -> String { std::env::var("JIRAFFE_FEED_URL").unwrap_or_else(|_| DEFAULT_FEED.to_string()) }
 
 #[derive(Serialize, Deserialize, Clone)]
 struct Creds { feed: String, token: String }
@@ -30,7 +33,7 @@ struct Feed { site: Option<String>, items: Vec<Item> }
 
 enum FetchError { SignedOut, Other(String) }
 
-enum UserEvent { Feed(Feed), SignedOut, Error(String), Menu(MenuEvent) }
+enum UserEvent { Feed(Feed), SignedOut, Error(String), Menu(MenuEvent), SignInCode(String), SignInDone(Result<Creds, String>) }
 
 // ---- credentials -----------------------------------------------------------------------
 
@@ -46,13 +49,45 @@ fn save_creds(c: &Creds) -> Result<(), String> {
 
 fn clear_creds() { let _ = keychain().delete_credential(); }
 
-/// Parses a pairing code of the form `jiraffe:<base64url(json {feed, token})>`.
-fn parse_pairing_code(code: &str) -> Result<Creds, String> {
-    let body = code.trim().strip_prefix("jiraffe:").ok_or("The clipboard doesn't contain a Jiraffe pairing code.")?;
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body).map_err(|_| "The pairing code is damaged.")?;
-    let c: Creds = serde_json::from_slice(&bytes).map_err(|_| "The pairing code is damaged.")?;
-    if !c.feed.starts_with("https://") || !c.token.starts_with("jrf_") { return Err("The pairing code is invalid.".into()); }
-    Ok(c)
+#[derive(Deserialize)]
+struct Start { device_secret: String, user_code: String, verify_url: String, interval: u64, expires_in: u64 }
+
+#[derive(Deserialize)]
+struct Poll { token: Option<String> }
+
+/// Device-style sign-in: start a request, open Jira for the user to approve, poll for the token.
+fn sign_in(proxy: EventLoopProxy<UserEvent>) {
+    std::thread::spawn(move || {
+        let result = (|| -> Result<Creds, String> {
+            let feed = feed_url();
+            let label = format!("{} ({})", gethostname::gethostname().to_string_lossy(), std::env::consts::OS);
+            let st: Start = ureq::post(&format!("{feed}?op=start"))
+                .send_json(serde_json::json!({ "label": label }))
+                .map_err(|e| format!("Couldn't reach Jiraffe in Jira: {e}"))?
+                .into_json().map_err(|e| e.to_string())?;
+            let _ = proxy.send_event(UserEvent::SignInCode(st.user_code.clone()));
+            open::that(&st.verify_url).map_err(|e| format!("Couldn't open the browser: {e}"))?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(st.expires_in);
+            while std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_secs(st.interval.max(1)));
+                let r = ureq::post(&format!("{feed}?op=poll"))
+                    .set("Authorization", &format!("Bearer {}", st.device_secret)).call();
+                match r {
+                    Ok(resp) if resp.status() == 200 => {
+                        let p: Poll = resp.into_json().map_err(|e| e.to_string())?;
+                        let token = p.token.ok_or("No token returned")?;
+                        return Ok(Creds { feed, token });
+                    }
+                    Ok(_) => continue, // 202 pending
+                    Err(ureq::Error::Status(403, _)) => return Err("The sign-in request was denied.".into()),
+                    Err(ureq::Error::Status(410, _)) => return Err("The sign-in request expired.".into()),
+                    Err(_) => continue, // transient network error: keep trying
+                }
+            }
+            Err("The sign-in request expired.".into())
+        })();
+        let _ = proxy.send_event(UserEvent::SignInDone(result));
+    });
 }
 
 // ---- polling ---------------------------------------------------------------------------
@@ -131,14 +166,15 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
     let wake = spawn_poller(creds.clone(), proxy.clone());
 
     let quit = MenuItem::new("Quit Jiraffe", true, None);
-    let sign_in = MenuItem::new("Sign in (paste pairing code)", true, None);
+    let sign_in_item = MenuItem::new("Sign in…", true, None);
     let sign_out = MenuItem::new("Sign out", true, None);
-    let ids = Ids { quit: quit.id().clone(), sign_in: sign_in.id().clone(), sign_out: sign_out.id().clone() };
+    let ids = Ids { quit: quit.id().clone(), sign_in: sign_in_item.id().clone(), sign_out: sign_out.id().clone() };
 
     let mut tray = None;
     let mut seen: HashSet<String> = HashSet::new();
     let mut first = true;
     let mut links: Vec<(MenuId, String)> = vec![];
+    let mut signing_in = false;
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -156,12 +192,11 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                 tray = Some(TrayIconBuilder::new().with_menu(Box::new(menu)).with_icon(icon(false))
                     .with_tooltip("Jiraffe").build().expect("tray"));
             }
-            tao::event::Event::UserEvent(UserEvent::SignedOut) => {
+            tao::event::Event::UserEvent(UserEvent::SignedOut) if !signing_in => {
                 let menu = Menu::new();
                 let _ = menu.append_items(&[
                     &MenuItem::new("Not signed in", false, None),
-                    &MenuItem::new("In Jira: Apps → Jiraffe → Create pairing code", false, None),
-                    &sign_in, &PredefinedMenuItem::separator(), &quit,
+                    &sign_in_item, &PredefinedMenuItem::separator(), &quit,
                 ]);
                 links.clear();
                 set_menu(&tray, menu, false, "Jiraffe: not signed in".into());
@@ -202,6 +237,29 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                 let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &sign_out, &quit]);
                 set_menu(&tray, menu, !items.is_empty(), format!("Jiraffe: {} item(s)", items.len()));
             }
+            tao::event::Event::UserEvent(UserEvent::SignInCode(code)) => {
+                let menu = Menu::new();
+                let _ = menu.append_items(&[
+                    &MenuItem::new("Approve in your browser…", false, None),
+                    &MenuItem::new(format!("Code: {code}"), false, None),
+                    &PredefinedMenuItem::separator(), &quit,
+                ]);
+                set_menu(&tray, menu, false, format!("Jiraffe: waiting for approval ({code})"));
+                notify("Jiraffe: finish signing in", &format!("Log in to Jira in your browser and approve code {code}."));
+            }
+            tao::event::Event::UserEvent(UserEvent::SignInDone(r)) => {
+                signing_in = false;
+                match r.and_then(|c| save_creds(&c).map(|_| c)) {
+                    Ok(c) => {
+                        *creds.lock().unwrap() = Some(c);
+                        first = true;
+                        seen.clear();
+                        notify("Jiraffe", "Signed in. Checking Jira…");
+                    }
+                    Err(msg) => notify("Jiraffe: sign-in failed", &msg),
+                }
+                let _ = wake.send(());
+            }
             tao::event::Event::UserEvent(UserEvent::Error(e)) => {
                 eprintln!("fetch failed: {e}");
                 if let Some(t) = &tray { let _ = t.set_tooltip(Some(format!("Jiraffe: can't reach Jira ({e})"))); }
@@ -210,18 +268,7 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                 if e.id == ids.quit {
                     *control_flow = ControlFlow::Exit;
                 } else if e.id == ids.sign_in {
-                    let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
-                    match parse_pairing_code(&text).and_then(|c| save_creds(&c).map(|_| c)) {
-                        Ok(c) => {
-                            *creds.lock().unwrap() = Some(c);
-                            first = true;
-                            seen.clear();
-                            let _ = arboard::Clipboard::new().and_then(|mut cb| cb.clear()); // don't leave the token on the clipboard
-                            notify("Jiraffe", "Signed in. Checking Jira…");
-                            let _ = wake.send(());
-                        }
-                        Err(msg) => notify("Jiraffe: sign-in failed", &format!("{msg} Copy the code from Jira (Apps → Jiraffe) and try again.")),
-                    }
+                    if !signing_in { signing_in = true; sign_in(proxy.clone()); }
                 } else if e.id == ids.sign_out {
                     clear_creds();
                     *creds.lock().unwrap() = None;

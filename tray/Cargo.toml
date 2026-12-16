@@ -13,5 +13,4 @@ serde_json = "1"
 open = "5"
 image = { version = "0.25", default-features = false, features = ["png"] }
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
-arboard = "3"
-base64 = "0.22"
+gethostname = "1"

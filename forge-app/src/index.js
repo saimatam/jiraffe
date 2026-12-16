@@ -1,5 +1,6 @@
 import api, { route } from '@forge/api';
 import { resolveToken } from './tokens.js';
+import { start, poll } from './signin.js';
 
 // Things that need the user's attention. Each rule is a JQL query run for the given account.
 const RULES = [
@@ -26,7 +27,23 @@ const header = (req, name) => {
   return Array.isArray(v) ? v[0] : v;
 };
 
+const op = (req) => {
+  const v = req.queryParameters?.op;
+  return Array.isArray(v) ? v[0] : v;
+};
+
 export const feed = async (req) => {
+  if (req.method === 'POST' && op(req) === 'start') {
+    let body = {};
+    try { body = JSON.parse(req.body || '{}'); } catch {}
+    return json(200, await start(body.label));
+  }
+  if (req.method === 'POST' && op(req) === 'poll') {
+    const r = await poll((header(req, 'authorization') ?? '').replace(/^Bearer\s+/i, ''));
+    const code = { approved: 200, pending: 202, denied: 403, expired: 410 }[r.status];
+    return json(code, r);
+  }
+
   const auth = header(req, 'authorization') ?? '';
   const accountId = await resolveToken(auth.replace(/^Bearer\s+/i, ''));
   if (!accountId) return json(401, { error: 'not signed in' });
