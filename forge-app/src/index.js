@@ -1,7 +1,8 @@
 import api, { route } from '@forge/api';
 import { resolveToken } from './tokens.js';
-import { start, poll } from './signin.js';
+import { start, poll, brokerOp } from './signin.js';
 import { jiraMentions } from './mentions.js';
+import { related } from './related.js';
 export { onMention } from './mentions.js';
 
 // Things that need the user's attention. Each rule is a JQL query run for the given account.
@@ -65,7 +66,14 @@ export const feed = async (req) => {
   if (req.method === 'POST' && op(req) === 'start') {
     let body = {};
     try { body = JSON.parse(req.body || '{}'); } catch {}
-    return json(200, await start(body.label));
+    const r = await start(body.label, body.site);
+    return json(r.error ? 400 : 200, r);
+  }
+  if (req.method === 'POST' && ['lookup', 'deny', 'deliver'].includes(op(req))) {
+    let body = {};
+    try { body = JSON.parse(req.body || '{}'); } catch {}
+    const r = await brokerOp(op(req), body);
+    return json(r.ok ? 200 : 404, r);
   }
   if (req.method === 'POST' && op(req) === 'poll') {
     const r = await poll((header(req, 'authorization') ?? '').replace(/^Bearer\s+/i, ''));
@@ -100,6 +108,7 @@ export const feed = async (req) => {
         kind: rule.kind,
         reason: rule.label,
         key: issue.key,
+        issueId: issue.id,
         summary: issue.fields.summary,
         updated: issue.fields.updated,
       });
@@ -109,5 +118,8 @@ export const feed = async (req) => {
   const site = info.ok ? (await info.json()).baseUrl : null;
   for (const m of await jiraMentions(accountId, site)) items.set(m.id, m);
   for (const m of await confluenceMentions(accountId, site)) items.set(m.id, m);
-  return json(200, { site, items: [...items.values()] });
+  // Related info across Atlassian apps for each Jira issue (cached; capped to keep calls low).
+  const list = [...items.values()];
+  await Promise.all(list.filter((i) => i.issueId).slice(0, 15).map(async (i) => { i.related = await related(accountId, i.issueId, site); }));
+  return json(200, { site, items: list });
 };

@@ -11,22 +11,47 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIconBuilder};
 
 const POLL: Duration = Duration::from_secs(120);
 const KEYCHAIN_SERVICE: &str = "com.jiraffe.tray";
 const KEYCHAIN_USER: &str = "pairing";
-/// The Forge web trigger for this Jira site. Override with JIRAFFE_FEED_URL.
-const DEFAULT_FEED: &str = "https://f36243e8-874b-427c-8d20-cb4ae07b05ab.hello.atlassian-dev.net/x1/91IN7RSEZ-UABV5wcxjLt2bs4-0";
+/// The Forge web trigger that brokers sign-in for every site. Override with JIRAFFE_BROKER_URL.
+const DEFAULT_BROKER: &str = "https://f36243e8-874b-427c-8d20-cb4ae07b05ab.hello.atlassian-dev.net/x1/91IN7RSEZ-UABV5wcxjLt2bs4-0";
 
-fn feed_url() -> String { std::env::var("JIRAFFE_FEED_URL").unwrap_or_else(|_| DEFAULT_FEED.to_string()) }
+fn broker_url() -> String { std::env::var("JIRAFFE_BROKER_URL").unwrap_or_else(|_| DEFAULT_BROKER.to_string()) }
+
+/// Asks which Jira site to use. Accepts "acme", "acme.atlassian.net" or a full URL.
+fn ask_site(default: &str) -> Option<String> {
+    let answer = tinyfiledialogs::input_box(
+        "Jiraffe: sign in",
+        "Which Jira site? (for example acme or acme.atlassian.net)",
+        default,
+    )?;
+    let host = answer.trim().trim_start_matches("https://").trim_start_matches("http://")
+        .split('/').next().unwrap_or("").to_lowercase();
+    if host.is_empty() { return None; }
+    Some(if host.contains('.') { host } else { format!("{host}.atlassian.net") })
+}
 
 #[derive(Serialize, Deserialize, Clone)]
-struct Creds { feed: String, token: String }
+struct Creds { feed: String, token: String, #[serde(default)] site: String }
 
 #[derive(Deserialize, Clone)]
-struct Item { id: String, reason: String, key: String, summary: String, #[serde(default)] url: Option<String> }
+struct Item {
+    #[serde(default)] kind: String,
+    id: String, reason: String, key: String, summary: String,
+    #[serde(default)] url: Option<String>,
+    #[serde(default)] related: Vec<RelatedGroup>,
+}
+
+/// Related info across Atlassian apps (linked issues, Confluence pages, pull requests, goals).
+#[derive(Deserialize, Clone)]
+struct RelatedGroup { label: String, links: Vec<RelatedLink> }
+
+#[derive(Deserialize, Clone)]
+struct RelatedLink { title: String, url: String }
 
 #[derive(Deserialize)]
 struct Feed { site: Option<String>, items: Vec<Item> }
@@ -53,30 +78,30 @@ fn clear_creds() { let _ = keychain().delete_credential(); }
 struct Start { device_secret: String, user_code: String, verify_url: String, interval: u64, expires_in: u64 }
 
 #[derive(Deserialize)]
-struct Poll { token: Option<String> }
+struct Poll { token: Option<String>, feed: Option<String>, site: Option<String> }
 
 /// Device-style sign-in: start a request, open Jira for the user to approve, poll for the token.
-fn sign_in(proxy: EventLoopProxy<UserEvent>) {
+fn sign_in(proxy: EventLoopProxy<UserEvent>, site: String) {
     std::thread::spawn(move || {
         let result = (|| -> Result<Creds, String> {
-            let feed = feed_url();
+            let broker = broker_url();
             let label = format!("{} ({})", gethostname::gethostname().to_string_lossy(), std::env::consts::OS);
-            let st: Start = ureq::post(&format!("{feed}?op=start"))
-                .send_json(serde_json::json!({ "label": label }))
-                .map_err(|e| format!("Couldn't reach Jiraffe in Jira: {e}"))?
+            let st: Start = ureq::post(&format!("{broker}?op=start"))
+                .send_json(serde_json::json!({ "label": label, "site": site }))
+                .map_err(|e| format!("Couldn't start sign-in for {site}: {e}"))?
                 .into_json().map_err(|e| e.to_string())?;
             let _ = proxy.send_event(UserEvent::SignInCode(st.user_code.clone()));
             open::that(&st.verify_url).map_err(|e| format!("Couldn't open the browser: {e}"))?;
             let deadline = std::time::Instant::now() + Duration::from_secs(st.expires_in);
             while std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_secs(st.interval.max(1)));
-                let r = ureq::post(&format!("{feed}?op=poll"))
+                let r = ureq::post(&format!("{broker}?op=poll"))
                     .set("Authorization", &format!("Bearer {}", st.device_secret)).call();
                 match r {
                     Ok(resp) if resp.status() == 200 => {
                         let p: Poll = resp.into_json().map_err(|e| e.to_string())?;
-                        let token = p.token.ok_or("No token returned")?;
-                        return Ok(Creds { feed, token });
+                        let (Some(token), Some(feed)) = (p.token, p.feed) else { return Err("No token returned".into()) };
+                        return Ok(Creds { feed, token, site: p.site.unwrap_or_else(|| format!("https://{site}")) });
                     }
                     Ok(_) => continue, // 202 pending
                     Err(ureq::Error::Status(403, _)) => return Err("The sign-in request was denied.".into()),
@@ -89,6 +114,69 @@ fn sign_in(proxy: EventLoopProxy<UserEvent>) {
         let _ = proxy.send_event(UserEvent::SignInDone(result));
     });
 }
+
+// ---- preferences ---------------------------------------------------------------------
+
+/// Alert kinds the user can turn on or off: (kind from the feed, label shown to the user).
+const KINDS: &[(&str, &str)] = &[
+    ("assigned", "Newly assigned to me"),
+    ("overdue", "Overdue"),
+    ("due-soon", "Due within 2 days"),
+    ("blocker", "High priority on me"),
+    ("reported-updated", "Updates on issues I reported"),
+    ("jira-mention", "Jira comment mentions"),
+    ("mention", "Confluence mentions"),
+];
+const RELATED_LABEL: &str = "Show related work";
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+struct Prefs { #[serde(default)] off: HashSet<String>, #[serde(default)] hide_related: bool }
+
+impl Prefs {
+    fn wants(&self, kind: &str) -> bool { !self.off.contains(kind) }
+}
+
+fn prefs_path() -> std::path::PathBuf {
+    #[cfg(target_os = "windows")]
+    let base = std::path::PathBuf::from(std::env::var("APPDATA").unwrap_or_default());
+    #[cfg(not(target_os = "windows"))]
+    let base = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/Application Support");
+    base.join("Jiraffe").join("prefs.json")
+}
+
+fn load_prefs() -> Prefs {
+    std::fs::read_to_string(prefs_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn save_prefs(p: &Prefs) {
+    let path = prefs_path();
+    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+    let _ = std::fs::write(path, serde_json::to_string_pretty(p).unwrap());
+}
+
+/// Preferences dialog: a checklist of alert types. Returns None if cancelled.
+#[cfg(target_os = "macos")]
+fn prefs_dialog(p: &Prefs) -> Option<Prefs> {
+    let q = |s: &str| format!("\"{}\"", s.replace('"', "\\\""));
+    let all: Vec<&str> = KINDS.iter().map(|(_, l)| *l).chain([RELATED_LABEL]).collect();
+    let on: Vec<&str> = KINDS.iter().filter(|(k, _)| p.wants(k)).map(|(_, l)| *l)
+        .chain((!p.hide_related).then_some(RELATED_LABEL)).collect();
+    let list = |v: &[&str]| v.iter().map(|s| q(s)).collect::<Vec<_>>().join(", ");
+    let script = format!(
+        "set r to choose from list {{{}}} with title \"Jiraffe Preferences\" with prompt \"Notify me about (⌘-click to toggle):\" default items {{{}}} OK button name \"Save\" with multiple selections allowed and empty selection allowed\nif r is false then return \"__cancel__\"\nset AppleScript's text item delimiters to linefeed\nreturn r as text",
+        list(&all), list(&on));
+    let out = std::process::Command::new("osascript").arg("-e").arg(script).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.status.success() || text == "__cancel__" { return None; }
+    let chosen: HashSet<&str> = text.lines().map(str::trim).collect();
+    Some(Prefs {
+        off: KINDS.iter().filter(|(_, l)| !chosen.contains(l)).map(|(k, _)| k.to_string()).collect(),
+        hide_related: !chosen.contains(RELATED_LABEL),
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn prefs_dialog(_: &Prefs) -> Option<Prefs> { None } // Windows: use the Preferences submenu checkboxes for now.
 
 // ---- polling ---------------------------------------------------------------------------
 
@@ -153,7 +241,7 @@ fn main() {
     run(event_loop);
 }
 
-struct Ids { quit: MenuId, sign_in: MenuId, sign_out: MenuId }
+struct Ids { quit: MenuId, sign_in: MenuId, sign_out: MenuId, switch_site: MenuId, prefs_dialog: MenuId }
 
 fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
     let proxy = event_loop.create_proxy();
@@ -168,7 +256,18 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
     let quit = MenuItem::new("Quit Jiraffe", true, None);
     let sign_in_item = MenuItem::new("Sign in…", true, None);
     let sign_out = MenuItem::new("Sign out", true, None);
-    let ids = Ids { quit: quit.id().clone(), sign_in: sign_in_item.id().clone(), sign_out: sign_out.id().clone() };
+    let switch_site = MenuItem::new("Switch site…", true, None);
+    let prefs_item = MenuItem::new("Preferences…", true, None);
+    let ids = Ids { quit: quit.id().clone(), sign_in: sign_in_item.id().clone(), sign_out: sign_out.id().clone(), switch_site: switch_site.id().clone(), prefs_dialog: prefs_item.id().clone() };
+
+    // Preferences submenu: one checkbox per alert kind, plus related work.
+    let mut prefs = load_prefs();
+    let prefs_menu = Submenu::new("Preferences", true);
+    let kind_checks: Vec<(String, CheckMenuItem)> = KINDS.iter()
+        .map(|(k, l)| (k.to_string(), CheckMenuItem::new(*l, true, prefs.wants(k), None))).collect();
+    let related_check = CheckMenuItem::new(RELATED_LABEL, true, !prefs.hide_related, None);
+    for (_, c) in &kind_checks { let _ = prefs_menu.append(c); }
+    let _ = prefs_menu.append_items(&[&PredefinedMenuItem::separator(), &related_check, &PredefinedMenuItem::separator(), &prefs_item]);
 
     let mut tray = None;
     let mut seen: HashSet<String> = HashSet::new();
@@ -202,9 +301,12 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                 set_menu(&tray, menu, false, "Jiraffe: not signed in".into());
             }
             tao::event::Event::UserEvent(UserEvent::Feed(feed)) => {
-                let items = feed.items;
+                let all_items = feed.items;
                 let site = feed.site.unwrap_or_default();
                 // Notify only for items not seen before; summarise the first batch.
+                // Kinds turned off in Preferences are neither notified nor listed.
+                let items: Vec<Item> = all_items.iter().filter(|i| prefs.wants(&i.kind)).cloned()
+                    .map(|mut i| { if prefs.hide_related { i.related.clear(); } i }).collect();
                 let fresh: Vec<&Item> = items.iter().filter(|i| !seen.contains(&i.id)).collect();
                 if first && !fresh.is_empty() {
                     notify("Jiraffe", &format!("{} item(s) need your attention", fresh.len()));
@@ -212,7 +314,7 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                     for i in &fresh { notify(&format!("{} · {}", i.reason, i.key), &i.summary); }
                 }
                 first = false;
-                seen = items.iter().map(|i| i.id.clone()).collect();
+                seen = all_items.iter().map(|i| i.id.clone()).collect();
 
                 let menu = Menu::new();
                 links.clear();
@@ -221,12 +323,32 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                 } else {
                     let mut groups: Vec<(String, Submenu)> = vec![];
                     for i in &items {
-                        let mi = MenuItem::new(format!("{}  {}", i.key, truncate(&i.summary, 60)), true, None);
+                        let title = format!("{}  {}", i.key, truncate(&i.summary, 60));
                         let url = i.url.clone().unwrap_or_else(|| format!("{}/browse/{}", site.trim_end_matches('/'), i.key));
-                        links.push((mi.id().clone(), url));
+                        // Plain item, or a submenu with "Open" plus related info when there is any.
+                        let entry: Box<dyn tray_icon::menu::IsMenuItem> = if i.related.is_empty() {
+                            let mi = MenuItem::new(&title, true, None);
+                            links.push((mi.id().clone(), url));
+                            Box::new(mi)
+                        } else {
+                            let sub = Submenu::new(&title, true);
+                            let open = MenuItem::new(format!("Open {}", i.key), true, None);
+                            links.push((open.id().clone(), url));
+                            let _ = sub.append_items(&[&open, &PredefinedMenuItem::separator(), &MenuItem::new("Related", false, None)]);
+                            for g in &i.related {
+                                let gs = Submenu::new(format!("{} ({})", g.label, g.links.len()), true);
+                                for l in &g.links {
+                                    let li = MenuItem::new(truncate(&l.title, 70), true, None);
+                                    links.push((li.id().clone(), l.url.clone()));
+                                    let _ = gs.append(&li);
+                                }
+                                let _ = sub.append(&gs);
+                            }
+                            Box::new(sub)
+                        };
                         match groups.iter().find(|(r, _)| r == &i.reason) {
-                            Some((_, s)) => { let _ = s.append(&mi); }
-                            None => { let s = Submenu::new(&i.reason, true); let _ = s.append(&mi); groups.push((i.reason.clone(), s)); }
+                            Some((_, s)) => { let _ = s.append(entry.as_ref()); }
+                            None => { let s = Submenu::new(&i.reason, true); let _ = s.append(entry.as_ref()); groups.push((i.reason.clone(), s)); }
                         }
                     }
                     for (r, s) in &groups {
@@ -235,7 +357,8 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                         let _ = menu.append(s);
                     }
                 }
-                let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &sign_out, &quit]);
+                let who = creds.lock().unwrap().as_ref().map(|c| c.site.trim_start_matches("https://").to_string()).unwrap_or_default();
+                let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &MenuItem::new(format!("Site: {who}"), false, None), &prefs_menu, &switch_site, &sign_out, &quit]);
                 set_menu(&tray, menu, !items.is_empty(), format!("Jiraffe: {} item(s)", items.len()));
             }
             tao::event::Event::UserEvent(UserEvent::SignInCode(code)) => {
@@ -268,8 +391,25 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
             tao::event::Event::UserEvent(UserEvent::Menu(e)) => {
                 if e.id == ids.quit {
                     *control_flow = ControlFlow::Exit;
-                } else if e.id == ids.sign_in {
-                    if !signing_in { signing_in = true; sign_in(proxy.clone()); }
+                } else if e.id == ids.sign_in || e.id == ids.switch_site {
+                    if !signing_in {
+                        let last = load_creds().map(|c| c.site.trim_start_matches("https://").to_string())
+                            .filter(|s| !s.is_empty()).unwrap_or_else(|| "one-atlas-eiee.atlassian.net".into());
+                        if let Some(site) = ask_site(&last) { signing_in = true; sign_in(proxy.clone(), site); }
+                    }
+                } else if e.id == ids.prefs_dialog {
+                    if let Some(p) = prefs_dialog(&prefs) { prefs = p; save_prefs(&prefs); }
+                    for (k, c) in &kind_checks { c.set_checked(prefs.wants(k)); }
+                    related_check.set_checked(!prefs.hide_related);
+                    let _ = wake.send(());
+                } else if let Some((k, c)) = kind_checks.iter().find(|(_, c)| *c.id() == e.id) {
+                    if c.is_checked() { prefs.off.remove(k); } else { prefs.off.insert(k.clone()); }
+                    save_prefs(&prefs);
+                    let _ = wake.send(());
+                } else if e.id == *related_check.id() {
+                    prefs.hide_related = !related_check.is_checked();
+                    save_prefs(&prefs);
+                    let _ = wake.send(());
                 } else if e.id == ids.sign_out {
                     clear_creds();
                     *creds.lock().unwrap() = None;

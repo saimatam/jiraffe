@@ -14,3 +14,4 @@ open = "5"
 image = { version = "0.25", default-features = false, features = ["png"] }
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
 gethostname = "1"
+tinyfiledialogs = "3"
