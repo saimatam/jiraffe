@@ -49,14 +49,20 @@ function buildJql() {
 }
 
 // ---- window ------------------------------------------------------------------------------
-const W = 700, H = 580, ROW_H = 34, MAX_ROWS = 8, ROWS_TOP = 440;
+// The editor is the accessory view of a standard alert: alert.runModal handles activation
+// and event delivery reliably (a hand-made modal window received no clicks under osascript).
+const W = 700, H = 440, ROW_H = 32, MAX_ROWS = 6, ROWS_TOP = 320;
 const app = $.NSApplication.sharedApplication;
 app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
-const win = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer(
-  $.NSMakeRect(0, 0, W, H), $.NSWindowStyleMaskTitled, $.NSBackingStoreBuffered, false);
-win.title = isNew ? 'Jiraffe: new filter' : 'Jiraffe: edit filter';
-win.level = $.NSFloatingWindowLevel;
-const content = win.contentView;
+const alert = $.NSAlert.alloc.init;
+alert.messageText = isNew ? 'New Jiraffe filter' : 'Edit Jiraffe filter';
+alert.informativeText = 'Get notified when issues start matching these conditions.';
+const ic = INPUT.icon ? $.NSImage.alloc.initWithContentsOfFile(INPUT.icon) : null;
+if (ic && !ic.isNil()) alert.icon = ic;
+alert.addButtonWithTitle('Save');
+alert.addButtonWithTitle('Cancel');
+if (!isNew) alert.addButtonWithTitle('Delete');
+const content = $.NSView.alloc.initWithFrame($.NSMakeRect(0, 0, W, H));
 
 let result = { action: 'cancel' };
 let rowViews = [];
@@ -64,7 +70,7 @@ let rowViews = [];
 ObjC.registerSubclass({
   name: 'JiraffeFilterTarget',
   methods: {
-    'act:': { types: ['void', ['id']], implementation: (sender) => onAction(sender.tag) },
+    'act:': { types: ['void', ['id']], implementation: (sender) => onAction(Number(sender.tag)) },
     'tick:': { types: ['void', ['id']], implementation: () => refreshPreview() },
   },
 });
@@ -101,35 +107,32 @@ function textField(value, x, y, w, h, tag) {
   return t;
 }
 
-label('Name', 20, H - 46, 60, true);
-const nameField = textField(start.name || '', 90, H - 48, W - 110, 24);
+label('Name', 20, H - 32, 60, true);
+const nameField = textField(start.name || '', 90, H - 34, W - 110, 24);
 nameField.placeholderString = 'For example: Bugs in my sprint';
 
-label('Notify me about issues matching', 20, H - 84, 210, false);
-const matchPop = popup(['all of these conditions', 'any of these conditions'], matchAll ? 0 : 1, 230, H - 88, 220, 905);
+label('Notify me about issues matching', 20, H - 68, 210, false);
+const matchPop = popup(['all of these conditions', 'any of these conditions'], matchAll ? 0 : 1, 230, H - 72, 220, 905);
 
-const addBtn = button('+ Add condition', 20, ROWS_TOP - MAX_ROWS * ROW_H - 4, 150, 900);
+const addBtn = button('+ Add condition', 16, 118, 150, 900);
 
-label('JQL', 20, 126, 40, true);
-const advCheck = $.NSButton.alloc.initWithFrame($.NSMakeRect(70, 124, 300, 24));
+label('JQL', 20, 92, 40, true);
+const advCheck = $.NSButton.alloc.initWithFrame($.NSMakeRect(70, 90, 300, 24));
 advCheck.setButtonType($.NSButtonTypeSwitch);
 advCheck.title = 'Edit the JQL directly';
 advCheck.state = advanced ? $.NSControlStateValueOn : $.NSControlStateValueOff;
 advCheck.target = target; advCheck.action = 'act:'; advCheck.tag = 904;
 content.addSubview(advCheck);
-const jqlField = textField(advanced ? (start.jql || '') : buildJql(), 20, 60, W - 40, 60);
+const jqlField = textField(advanced ? (start.jql || '') : buildJql(), 20, 36, W - 40, 50);
 jqlField.cell.wraps = true;
 jqlField.cell.scrollable = false;
 jqlField.font = $.NSFont.userFixedPitchFontOfSize(12);
 
-const errorLabel = label(INPUT.error || '', 20, 22, W - 360, false);
+const errorLabel = label(INPUT.error || '', 20, 8, W - 40, false);
 errorLabel.textColor = $.NSColor.systemRedColor;
 errorLabel.lineBreakMode = $.NSLineBreakByTruncatingTail;
 errorLabel.toolTip = INPUT.error || '';
 
-if (!isNew) button('Delete', W - 330, 14, 90, 903);
-button('Cancel', W - 230, 14, 100, 902, '\u001b');
-button('Save', W - 120, 14, 100, 901, '\r');
 
 // ---- rows --------------------------------------------------------------------------------
 function readRows() {
@@ -197,7 +200,7 @@ function onAction(tag) {
     return;
   }
   switch (tag) {
-    case 900: rows.push({ field: 'status', op: 'is not', value: '' }); renderRows(); break;
+    case 900: rows.push({ field: 'statusCategory', op: 'is not', value: 'Done' }); renderRows(); break;
     case 905: matchAll = matchPop.indexOfSelectedItem === 0; refreshPreview(); break;
     case 904:
       advanced = advCheck.state === $.NSControlStateValueOn;
@@ -205,28 +208,28 @@ function onAction(tag) {
       if (!advanced) jqlField.stringValue = buildJql();
       renderRows();
       break;
-    case 901: {
-      const name = nameField.stringValue.js.trim();
-      const jql = advanced ? jqlField.stringValue.js.trim() : buildJql();
-      if (!name) { errorLabel.stringValue = 'Give the filter a name.'; return; }
-      if (!jql) { errorLabel.stringValue = 'Add at least one condition.'; return; }
-      result = { action: 'save', name, jql, builder: { match: matchAll ? 'all' : 'any', rows, advanced } };
-      app.stopModalWithCode(1);
-      break;
-    }
-    case 902: result = { action: 'cancel' }; app.stopModalWithCode(0); break;
-    case 903: result = { action: 'delete' }; app.stopModalWithCode(2); break;
   }
+}
+
+function saveResult() {
+  readRows();
+  const name = nameField.stringValue.js.trim();
+  const jql = advanced ? jqlField.stringValue.js.trim() : buildJql();
+  const filter = { name, jql, builder: { match: matchAll ? 'all' : 'any', rows, advanced } };
+  if (!name) return { action: 'invalid', error: 'Give the filter a name.', ...filter };
+  if (!jql) return { action: 'invalid', error: 'Add at least one condition.', ...filter };
+  return { action: 'save', ...filter };
 }
 
 jqlField.editable = advanced;
 renderRows();
 const timer = $.NSTimer.timerWithTimeIntervalTargetSelectorUserInfoRepeats(0.4, target, 'tick:', null, true);
 $.NSRunLoop.currentRunLoop.addTimerForMode(timer, $.NSModalPanelRunLoopMode);
-win.center;
+alert.accessoryView = content;
+alert.window.level = $.NSFloatingWindowLevel;
 app.activateIgnoringOtherApps(true);
-win.makeKeyAndOrderFront(null);
-app.runModalForWindow(win);
+const answer = alert.runModal;
 timer.invalidate;
-win.orderOut(null);
+if (answer == $.NSAlertFirstButtonReturn) result = saveResult();
+else if (answer == $.NSAlertThirdButtonReturn) result = { action: 'delete' };
 JSON.stringify(result);

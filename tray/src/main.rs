@@ -288,11 +288,12 @@ fn put_filters(c: &Creds, list: &[Filter]) -> Result<Vec<Filter>, String> {
 const FILTER_EDITOR_JS: &str = include_str!("../assets/filter-editor.js");
 
 #[derive(Deserialize)]
-struct EditorResult { action: String, #[serde(default)] name: String, #[serde(default)] jql: String, #[serde(default)] builder: Option<serde_json::Value> }
+struct EditorResult { action: String, #[serde(default)] error: Option<String>, #[serde(default)] name: String, #[serde(default)] jql: String, #[serde(default)] builder: Option<serde_json::Value> }
 
 /// Opens the native filter editor window and waits for it to close.
 fn run_filter_editor(meta: &serde_json::Value, filter: Option<&Filter>, error: Option<&str>) -> Option<EditorResult> {
-    let input = serde_json::json!({ "meta": meta, "filter": filter, "error": error });
+    let icon = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/giraffe-1024.png");
+    let input = serde_json::json!({ "meta": meta, "filter": filter, "error": error, "icon": icon });
     let script = format!("const INPUT = {input};\n{FILTER_EDITOR_JS}");
     let out = std::process::Command::new("osascript").args(["-l", "JavaScript", "-e", &script]).output().ok()?;
     if !out.status.success() { eprintln!("{} filter editor failed: {}", stamp(), String::from_utf8_lossy(&out.stderr)); }
@@ -313,6 +314,13 @@ fn edit_filter(creds: Creds, editing: Option<String>, proxy: EventLoopProxy<User
             let Some(res) = run_filter_editor(&meta, draft.as_ref(), error.as_deref()) else { return };
             let mut next = list.clone();
             match res.action.as_str() {
+                "invalid" => {
+                    // Reopen with the message, keeping what the user entered.
+                    let id = draft.as_ref().map(|d| d.id.clone()).unwrap_or_default();
+                    draft = Some(Filter { id, name: res.name, jql: res.jql, builder: res.builder });
+                    error = res.error;
+                    continue;
+                }
                 "save" => {
                     let f = Filter {
                         id: draft.as_ref().map(|d| d.id.clone()).filter(|id| !id.is_empty()).unwrap_or_default(),
