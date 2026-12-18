@@ -6,7 +6,7 @@
 //! token, stored in the OS keychain (macOS Keychain / Windows Credential Manager).
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -38,7 +38,7 @@ fn ask_site(default: &str) -> Option<String> {
 #[derive(Serialize, Deserialize, Clone)]
 struct Creds { feed: String, token: String, #[serde(default)] site: String }
 
-#[derive(Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 struct Item {
     #[serde(default)] kind: String,
     id: String, reason: String, key: String, summary: String,
@@ -47,13 +47,13 @@ struct Item {
 }
 
 /// Related info across Atlassian apps (linked issues, Confluence pages, pull requests, goals).
-#[derive(Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 struct RelatedGroup { label: String, links: Vec<RelatedLink> }
 
-#[derive(Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 struct RelatedLink { title: String, url: String }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct Feed { site: Option<String>, items: Vec<Item> }
 
 enum FetchError { SignedOut, Other(String) }
@@ -130,11 +130,43 @@ const KINDS: &[(&str, &str)] = &[
 const RELATED_LABEL: &str = "Show related work";
 
 #[derive(Serialize, Deserialize, Clone, Default)]
-struct Prefs { #[serde(default)] off: HashSet<String>, #[serde(default)] hide_related: bool }
+struct Prefs {
+    #[serde(default)] off: HashSet<String>,
+    #[serde(default)] hide_related: bool,
+    /// Alerts older than this many days are removed automatically (pinned ones stay).
+    #[serde(default)] keep_days: Option<u64>,
+}
+
+const KEEP_CHOICES: &[u64] = &[1, 3, 7, 14, 30];
+const DEFAULT_KEEP_DAYS: u64 = 7;
 
 impl Prefs {
     fn wants(&self, kind: &str) -> bool { !self.off.contains(kind) }
+    fn keep_days(&self) -> u64 { self.keep_days.unwrap_or(DEFAULT_KEEP_DAYS) }
 }
+
+/// Per-alert state kept on this Mac: when each alert was first seen, pinned alerts
+/// (a snapshot, so they stay even after Jira stops reporting them) and deleted alerts.
+#[derive(Serialize, Deserialize, Default)]
+struct AlertState {
+    #[serde(default)] first_seen: HashMap<String, u64>,
+    #[serde(default)] pinned: HashMap<String, Item>,
+    #[serde(default)] deleted: HashMap<String, u64>,
+}
+
+fn state_path() -> std::path::PathBuf { prefs_path().with_file_name("alerts.json") }
+
+fn load_state() -> AlertState {
+    std::fs::read_to_string(state_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn save_state(st: &AlertState) {
+    let path = state_path();
+    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+    let _ = std::fs::write(path, serde_json::to_string(st).unwrap());
+}
+
+enum Action { Pin(String), Unpin(String), Delete(String) }
 
 fn prefs_path() -> std::path::PathBuf {
     #[cfg(target_os = "windows")]
@@ -154,24 +186,67 @@ fn save_prefs(p: &Prefs) {
     let _ = std::fs::write(path, serde_json::to_string_pretty(p).unwrap());
 }
 
-/// Preferences dialog: a checklist of alert types. Returns None if cancelled.
+/// Preferences dialog: a native macOS alert with one real checkbox per alert type.
+/// Built with JavaScript for Automation (Cocoa bridge), so no extra GUI toolkit is needed.
+/// Returns None if cancelled.
 #[cfg(target_os = "macos")]
 fn prefs_dialog(p: &Prefs) -> Option<Prefs> {
-    let q = |s: &str| format!("\"{}\"", s.replace('"', "\\\""));
-    let all: Vec<&str> = KINDS.iter().map(|(_, l)| *l).chain([RELATED_LABEL]).collect();
-    let on: Vec<&str> = KINDS.iter().filter(|(k, _)| p.wants(k)).map(|(_, l)| *l)
-        .chain((!p.hide_related).then_some(RELATED_LABEL)).collect();
-    let list = |v: &[&str]| v.iter().map(|s| q(s)).collect::<Vec<_>>().join(", ");
-    let script = format!(
-        "set r to choose from list {{{}}} with title \"Jiraffe Preferences\" with prompt \"Notify me about (⌘-click to toggle):\" default items {{{}}} OK button name \"Save\" with multiple selections allowed and empty selection allowed\nif r is false then return \"__cancel__\"\nset AppleScript's text item delimiters to linefeed\nreturn r as text",
-        list(&all), list(&on));
-    let out = std::process::Command::new("osascript").arg("-e").arg(script).output().ok()?;
+    let rows: Vec<serde_json::Value> = KINDS.iter().map(|(k, l)| serde_json::json!([k, l, p.wants(k)]))
+        .chain([serde_json::json!(["__related", RELATED_LABEL, !p.hide_related])]).collect();
+    let script = format!(r#"
+ObjC.import('Cocoa');
+const rows = {rows};
+const app = $.NSApplication.sharedApplication;
+app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
+const alert = $.NSAlert.alloc.init;
+alert.messageText = 'Jiraffe Preferences';
+const ic = $.NSImage.alloc.initWithContentsOfFile({icon});
+if (ic && !ic.isNil()) alert.icon = ic;
+alert.informativeText = 'Notify me about:';
+alert.addButtonWithTitle('Save');
+alert.addButtonWithTitle('Cancel');
+const h = 24, w = 300, gap = 10, keepH = 36;
+const total = rows.length * h + gap + keepH;
+const view = $.NSView.alloc.initWithFrame($.NSMakeRect(0, 0, w, total));
+const boxes = rows.map((r, i) => {{
+  let y = total - (i + 1) * h;
+  if (i === rows.length - 1) y = keepH;
+  const b = $.NSButton.alloc.initWithFrame($.NSMakeRect(0, y, w, h));
+  b.setButtonType($.NSButtonTypeSwitch);
+  b.title = r[1];
+  b.state = r[2] ? $.NSControlStateValueOn : $.NSControlStateValueOff;
+  view.addSubview(b);
+  return b;
+}});
+// "Delete alerts after" pop-up at the bottom.
+const label = $.NSTextField.labelWithString('Delete alerts after:');
+label.frame = $.NSMakeRect(0, 6, 140, 20);
+view.addSubview(label);
+const pop = $.NSPopUpButton.alloc.initWithFramePullsDown($.NSMakeRect(140, 2, 120, 26), false);
+const choices = {choices};
+choices.forEach(d => pop.addItemWithTitle(d === 1 ? '1 day' : d + ' days'));
+pop.selectItemAtIndex(Math.max(0, choices.indexOf({keep})));
+view.addSubview(pop);
+alert.accessoryView = view;
+app.activateIgnoringOtherApps(true);
+alert.window.level = $.NSFloatingWindowLevel;
+if (alert.runModal != $.NSAlertFirstButtonReturn) {{ '__cancel__'; }}
+else {{ JSON.stringify({{ on: rows.filter((r, i) => boxes[i].state == $.NSControlStateValueOn).map(r => r[0]), keep: choices[pop.indexOfSelectedItem] }}); }}
+"#, rows = serde_json::Value::Array(rows), choices = serde_json::json!(KEEP_CHOICES), keep = p.keep_days(),
+        icon = serde_json::json!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/giraffe-1024.png")));
+    let out = std::process::Command::new("osascript").args(["-l", "JavaScript", "-e", &script]).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if !out.status.success() || text == "__cancel__" { return None; }
-    let chosen: HashSet<&str> = text.lines().map(str::trim).collect();
+    if !out.status.success() || text == "__cancel__" {
+        if !out.status.success() { eprintln!("prefs dialog failed: {}", String::from_utf8_lossy(&out.stderr)); }
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct Answer { on: HashSet<String>, keep: u64 }
+    let Answer { on, keep } = serde_json::from_str(&text).ok()?;
     Some(Prefs {
-        off: KINDS.iter().filter(|(_, l)| !chosen.contains(l)).map(|(k, _)| k.to_string()).collect(),
-        hide_related: !chosen.contains(RELATED_LABEL),
+        off: KINDS.iter().filter(|(k, _)| !on.contains(*k)).map(|(k, _)| k.to_string()).collect(),
+        hide_related: !on.contains("__related"),
+        keep_days: Some(keep),
     })
 }
 
@@ -267,7 +342,14 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
         .map(|(k, l)| (k.to_string(), CheckMenuItem::new(*l, true, prefs.wants(k), None))).collect();
     let related_check = CheckMenuItem::new(RELATED_LABEL, true, !prefs.hide_related, None);
     for (_, c) in &kind_checks { let _ = prefs_menu.append(c); }
-    let _ = prefs_menu.append_items(&[&PredefinedMenuItem::separator(), &related_check, &PredefinedMenuItem::separator(), &prefs_item]);
+    let keep_menu = Submenu::new("Delete alerts after", true);
+    let keep_checks: Vec<(u64, CheckMenuItem)> = KEEP_CHOICES.iter()
+        .map(|d| (*d, CheckMenuItem::new(if *d == 1 { "1 day".to_string() } else { format!("{d} days") }, true, prefs.keep_days() == *d, None))).collect();
+    for (_, c) in &keep_checks { let _ = keep_menu.append(c); }
+    let _ = prefs_menu.append_items(&[&PredefinedMenuItem::separator(), &related_check, &keep_menu, &PredefinedMenuItem::separator(), &prefs_item]);
+    let mut state = load_state();
+    let mut last_feed: Option<Feed> = None;
+    let mut actions: Vec<(MenuId, Action)> = vec![];
 
     let mut tray = None;
     let mut seen: HashSet<String> = HashSet::new();
@@ -301,8 +383,29 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                 set_menu(&tray, menu, false, "Jiraffe: not signed in".into());
             }
             tao::event::Event::UserEvent(UserEvent::Feed(feed)) => {
+                last_feed = Some(feed.clone());
                 let all_items = feed.items;
+                eprintln!("{} feed: {} item(s)", stamp(), all_items.len());
                 let site = feed.site.unwrap_or_default();
+
+                // Retention, pins and deletes. Pinned alerts are refreshed from the feed and kept
+                // when it no longer lists them; deleted and expired alerts are hidden.
+                let now = stamp();
+                let max_age = prefs.keep_days() * 86_400;
+                for i in &all_items {
+                    state.first_seen.entry(i.id.clone()).or_insert(now);
+                    if state.pinned.contains_key(&i.id) { state.pinned.insert(i.id.clone(), i.clone()); }
+                }
+                let live: HashSet<String> = all_items.iter().map(|i| i.id.clone()).collect();
+                // Forget bookkeeping for alerts that are gone from the feed and past retention.
+                state.first_seen.retain(|id, t| live.contains(id) || state.pinned.contains_key(id) || now - *t <= max_age);
+                state.deleted.retain(|id, t| live.contains(id) || now - *t <= max_age);
+                save_state(&state);
+                let mut all_items: Vec<Item> = all_items.into_iter()
+                    .filter(|i| !state.deleted.contains_key(&i.id))
+                    .filter(|i| state.pinned.contains_key(&i.id) || now - state.first_seen.get(&i.id).copied().unwrap_or(now) <= max_age)
+                    .collect();
+                for (id, p) in &state.pinned { if !live.contains(id) { all_items.push(p.clone()); } }
                 // Notify only for items not seen before; summarise the first batch.
                 // Kinds turned off in Preferences are neither notified nor listed.
                 let items: Vec<Item> = all_items.iter().filter(|i| prefs.wants(&i.kind)).cloned()
@@ -318,23 +421,30 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
 
                 let menu = Menu::new();
                 links.clear();
+                actions.clear();
                 if items.is_empty() {
                     let _ = menu.append(&MenuItem::new("All clear ✓", false, None));
                 } else {
                     let mut groups: Vec<(String, Submenu)> = vec![];
+                    let pinned_group = Submenu::new("Pinned", true);
+                    let mut pinned_n = 0;
                     for i in &items {
                         let title = format!("{}  {}", i.key, truncate(&i.summary, 60));
                         let url = i.url.clone().unwrap_or_else(|| format!("{}/browse/{}", site.trim_end_matches('/'), i.key));
-                        // Plain item, or a submenu with "Open" plus related info when there is any.
-                        let entry: Box<dyn tray_icon::menu::IsMenuItem> = if i.related.is_empty() {
-                            let mi = MenuItem::new(&title, true, None);
-                            links.push((mi.id().clone(), url));
-                            Box::new(mi)
-                        } else {
-                            let sub = Submenu::new(&title, true);
-                            let open = MenuItem::new(format!("Open {}", i.key), true, None);
-                            links.push((open.id().clone(), url));
-                            let _ = sub.append_items(&[&open, &PredefinedMenuItem::separator(), &MenuItem::new("Related", false, None)]);
+                        // Each alert: Open, Pin/Unpin, Delete, then related info when there is any.
+                        let is_pinned = state.pinned.contains_key(&i.id);
+                        let sub = Submenu::new(if is_pinned { format!("📌 {title}") } else { title.clone() }, true);
+                        let open = MenuItem::new(format!("Open {}", i.key), true, None);
+                        links.push((open.id().clone(), url));
+                        let pin = MenuItem::new(if is_pinned { "Unpin" } else { "Pin" }, true, None);
+                        actions.push((pin.id().clone(), if is_pinned { Action::Unpin(i.id.clone()) } else { Action::Pin(i.id.clone()) }));
+                        let del = MenuItem::new("Delete", true, None);
+                        actions.push((del.id().clone(), Action::Delete(i.id.clone())));
+                        let _ = sub.append_items(&[&open, &pin, &del]);
+                        {
+                            if !i.related.is_empty() {
+                                let _ = sub.append_items(&[&PredefinedMenuItem::separator(), &MenuItem::new("Related", false, None)]);
+                            }
                             for g in &i.related {
                                 let gs = Submenu::new(format!("{} ({})", g.label, g.links.len()), true);
                                 for l in &g.links {
@@ -344,15 +454,19 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                                 }
                                 let _ = sub.append(&gs);
                             }
-                            Box::new(sub)
-                        };
+                        }
+                        if is_pinned { let _ = pinned_group.append(&sub); pinned_n += 1; continue; }
                         match groups.iter().find(|(r, _)| r == &i.reason) {
-                            Some((_, s)) => { let _ = s.append(entry.as_ref()); }
-                            None => { let s = Submenu::new(&i.reason, true); let _ = s.append(entry.as_ref()); groups.push((i.reason.clone(), s)); }
+                            Some((_, s)) => { let _ = s.append(&sub); }
+                            None => { let s = Submenu::new(&i.reason, true); let _ = s.append(&sub); groups.push((i.reason.clone(), s)); }
                         }
                     }
+                    if pinned_n > 0 {
+                        pinned_group.set_text(format!("Pinned ({pinned_n})"));
+                        let _ = menu.append_items(&[&pinned_group, &PredefinedMenuItem::separator()]);
+                    }
                     for (r, s) in &groups {
-                        let n = items.iter().filter(|i| &i.reason == r).count();
+                        let n = items.iter().filter(|i| &i.reason == r && !state.pinned.contains_key(&i.id)).count();
                         s.set_text(format!("{r} ({n})"));
                         let _ = menu.append(s);
                     }
@@ -385,7 +499,7 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                 let _ = wake.send(());
             }
             tao::event::Event::UserEvent(UserEvent::Error(e)) => {
-                eprintln!("fetch failed: {e}");
+                eprintln!("{} fetch failed: {e}", stamp());
                 if let Some(t) = &tray { let _ = t.set_tooltip(Some(format!("Jiraffe: can't reach Jira ({e})"))); }
             }
             tao::event::Event::UserEvent(UserEvent::Menu(e)) => {
@@ -401,6 +515,7 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                     if let Some(p) = prefs_dialog(&prefs) { prefs = p; save_prefs(&prefs); }
                     for (k, c) in &kind_checks { c.set_checked(prefs.wants(k)); }
                     related_check.set_checked(!prefs.hide_related);
+                    for (d, c) in &keep_checks { c.set_checked(*d == prefs.keep_days()); }
                     let _ = wake.send(());
                 } else if let Some((k, c)) = kind_checks.iter().find(|(_, c)| *c.id() == e.id) {
                     if c.is_checked() { prefs.off.remove(k); } else { prefs.off.insert(k.clone()); }
@@ -410,6 +525,22 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                     prefs.hide_related = !related_check.is_checked();
                     save_prefs(&prefs);
                     let _ = wake.send(());
+                } else if let Some((d, _)) = keep_checks.iter().find(|(_, c)| *c.id() == e.id) {
+                    prefs.keep_days = Some(*d);
+                    save_prefs(&prefs);
+                    for (k, c) in &keep_checks { c.set_checked(*k == *d); }
+                    if let Some(f) = &last_feed { let _ = proxy.send_event(UserEvent::Feed(f.clone())); }
+                } else if let Some((_, a)) = actions.iter().find(|(id, _)| *id == e.id) {
+                    match a {
+                        Action::Pin(id) => {
+                            let item = last_feed.as_ref().and_then(|f| f.items.iter().find(|i| &i.id == id).cloned());
+                            if let Some(i) = item { state.pinned.insert(id.clone(), i); }
+                        }
+                        Action::Unpin(id) => { state.pinned.remove(id); }
+                        Action::Delete(id) => { state.pinned.remove(id); state.deleted.insert(id.clone(), stamp()); }
+                    }
+                    save_state(&state);
+                    if let Some(f) = &last_feed { let _ = proxy.send_event(UserEvent::Feed(f.clone())); }
                 } else if e.id == ids.sign_out {
                     clear_creds();
                     *creds.lock().unwrap() = None;
@@ -424,9 +555,21 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
 }
 
 fn notify(title: &str, body: &str) {
+    eprintln!("{} notify: {title}", stamp());
+    // On macOS, notify-rust reports success but shows no banner for an unbundled binary,
+    // so post through the system's own notification command instead.
+    #[cfg(target_os = "macos")]
+    {
+        let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+        let _ = std::process::Command::new("osascript")
+            .arg("-e").arg(format!("display notification {} with title {}", q(body), q(title))).status();
+    }
+    #[cfg(not(target_os = "macos"))]
     let _ = notify_rust::Notification::new().summary(title).body(body).show();
 }
 
 fn truncate(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s.to_string() } else { s.chars().take(n).collect::<String>() + "…" }
 }
+
+fn stamp() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) }
