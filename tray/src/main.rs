@@ -58,7 +58,7 @@ struct Feed { site: Option<String>, items: Vec<Item> }
 
 enum FetchError { SignedOut, Other(String) }
 
-enum UserEvent { Feed(Feed), SignedOut, Error(String), Menu(MenuEvent), SignInCode(String), SignInDone(Result<Creds, String>) }
+enum UserEvent { Filters(Vec<Filter>), Feed(Feed), SignedOut, Error(String), Menu(MenuEvent), SignInCode(String), SignInDone(Result<Creds, String>) }
 
 // ---- credentials -----------------------------------------------------------------------
 
@@ -253,6 +253,88 @@ else {{ JSON.stringify({{ on: rows.filter((r, i) => boxes[i].state == $.NSContro
 #[cfg(not(target_os = "macos"))]
 fn prefs_dialog(_: &Prefs) -> Option<Prefs> { None } // Windows: use the Preferences submenu checkboxes for now.
 
+// ---- custom JQL filters ------------------------------------------------------------------
+
+/// A user-defined JQL filter, stored on the server so it follows the user across devices.
+/// `builder` is the Mac editor's drop-down state, kept so the filter reopens as it was built.
+#[derive(Serialize, Deserialize, Clone)]
+struct Filter { id: String, name: String, jql: String, #[serde(default)] builder: Option<serde_json::Value> }
+
+#[derive(Deserialize)]
+struct FilterList { #[serde(default)] filters: Vec<Filter>, #[serde(default)] error: Option<String> }
+
+fn op_url(c: &Creds, op: &str) -> String {
+    format!("{}{}op={op}", c.feed, if c.feed.contains('?') { '&' } else { '?' })
+}
+
+fn get_filters(c: &Creds) -> Result<Vec<Filter>, String> {
+    let r: FilterList = ureq::get(&op_url(c, "filters")).set("Authorization", &format!("Bearer {}", c.token))
+        .timeout(Duration::from_secs(30)).call().map_err(|e| e.to_string())?.into_json().map_err(|e| e.to_string())?;
+    Ok(r.filters)
+}
+
+/// Saves the whole list; the server checks every query and answers with an error message if one is invalid.
+fn put_filters(c: &Creds, list: &[Filter]) -> Result<Vec<Filter>, String> {
+    let resp = ureq::post(&op_url(c, "filters")).set("Authorization", &format!("Bearer {}", c.token))
+        .timeout(Duration::from_secs(30)).send_json(serde_json::json!({ "filters": list }));
+    let body: FilterList = match resp {
+        Ok(r) => r.into_json().map_err(|e| e.to_string())?,
+        Err(ureq::Error::Status(_, r)) => r.into_json().map_err(|e| e.to_string())?,
+        Err(e) => return Err(e.to_string()),
+    };
+    match body.error { Some(e) => Err(e), None => Ok(body.filters) }
+}
+
+const FILTER_EDITOR_JS: &str = include_str!("../assets/filter-editor.js");
+
+#[derive(Deserialize)]
+struct EditorResult { action: String, #[serde(default)] name: String, #[serde(default)] jql: String, #[serde(default)] builder: Option<serde_json::Value> }
+
+/// Opens the native filter editor window and waits for it to close.
+fn run_filter_editor(meta: &serde_json::Value, filter: Option<&Filter>, error: Option<&str>) -> Option<EditorResult> {
+    let input = serde_json::json!({ "meta": meta, "filter": filter, "error": error });
+    let script = format!("const INPUT = {input};\n{FILTER_EDITOR_JS}");
+    let out = std::process::Command::new("osascript").args(["-l", "JavaScript", "-e", &script]).output().ok()?;
+    if !out.status.success() { eprintln!("{} filter editor failed: {}", stamp(), String::from_utf8_lossy(&out.stderr)); }
+    serde_json::from_slice(String::from_utf8_lossy(&out.stdout).trim().as_bytes()).ok()
+}
+
+/// Edits (or, with `editing` = None, creates) a filter on a background thread: opens the editor,
+/// saves through the server and reopens the editor with the server's message if the JQL is invalid.
+fn edit_filter(creds: Creds, editing: Option<String>, proxy: EventLoopProxy<UserEvent>) {
+    std::thread::spawn(move || {
+        let meta = ureq::get(&op_url(&creds, "filterMeta")).set("Authorization", &format!("Bearer {}", creds.token))
+            .timeout(Duration::from_secs(30)).call().ok().and_then(|r| r.into_json::<serde_json::Value>().ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        let mut list = match get_filters(&creds) { Ok(l) => l, Err(e) => { notify("Jiraffe: filters", &format!("Couldn't load your filters: {e}")); return; } };
+        let mut draft: Option<Filter> = editing.as_ref().and_then(|id| list.iter().find(|f| &f.id == id).cloned());
+        let mut error: Option<String> = None;
+        loop {
+            let Some(res) = run_filter_editor(&meta, draft.as_ref(), error.as_deref()) else { return };
+            let mut next = list.clone();
+            match res.action.as_str() {
+                "save" => {
+                    let f = Filter {
+                        id: draft.as_ref().map(|d| d.id.clone()).filter(|id| !id.is_empty()).unwrap_or_default(),
+                        name: res.name, jql: res.jql, builder: res.builder,
+                    };
+                    match next.iter_mut().find(|x| !f.id.is_empty() && x.id == f.id) {
+                        Some(x) => *x = f.clone(),
+                        None => next.push(f.clone()),
+                    }
+                    draft = Some(f);
+                }
+                "delete" => { if let Some(d) = &draft { next.retain(|x| x.id != d.id); } }
+                _ => return,
+            }
+            match put_filters(&creds, &next) {
+                Ok(saved) => { list = saved; let _ = proxy.send_event(UserEvent::Filters(list)); return; }
+                Err(e) => error = Some(e),
+            }
+        }
+    });
+}
+
 // ---- polling ---------------------------------------------------------------------------
 
 fn fetch(c: &Creds) -> Result<Feed, FetchError> {
@@ -346,7 +428,17 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
     let keep_checks: Vec<(u64, CheckMenuItem)> = KEEP_CHOICES.iter()
         .map(|d| (*d, CheckMenuItem::new(if *d == 1 { "1 day".to_string() } else { format!("{d} days") }, true, prefs.keep_days() == *d, None))).collect();
     for (_, c) in &keep_checks { let _ = keep_menu.append(c); }
-    let _ = prefs_menu.append_items(&[&PredefinedMenuItem::separator(), &related_check, &keep_menu, &PredefinedMenuItem::separator(), &prefs_item]);
+    let filters_menu = Submenu::new("My JQL filters", true);
+    let new_filter = MenuItem::new("New filter…", true, None);
+    let new_filter_id = new_filter.id().clone();
+    let mut filter_items: Vec<(MenuItem, String)> = vec![];
+    let _ = filters_menu.append(&new_filter);
+    let _ = prefs_menu.append_items(&[&PredefinedMenuItem::separator(), &filters_menu, &related_check, &keep_menu, &PredefinedMenuItem::separator(), &prefs_item]);
+    // Load the user's filters into the menu in the background.
+    if let Some(c) = creds.lock().unwrap().clone() {
+        let p = proxy.clone();
+        std::thread::spawn(move || { if let Ok(l) = get_filters(&c) { let _ = p.send_event(UserEvent::Filters(l)); } });
+    }
     let mut state = load_state();
     let mut last_feed: Option<Feed> = None;
     let mut actions: Vec<(MenuId, Action)> = vec![];
@@ -475,6 +567,16 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                 let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &MenuItem::new(format!("Site: {who}"), false, None), &prefs_menu, &switch_site, &sign_out, &quit]);
                 set_menu(&tray, menu, !items.is_empty(), format!("Jiraffe: {} item(s)", items.len()));
             }
+            tao::event::Event::UserEvent(UserEvent::Filters(list)) => {
+                // Rebuild "My JQL filters": one entry per filter (click to edit), then "New filter…".
+                for (mi, _) in filter_items.drain(..) { let _ = filters_menu.remove(&mi); }
+                for (i, f) in list.iter().enumerate() {
+                    let mi = MenuItem::new(format!("{}…", truncate(&f.name, 40)), true, None);
+                    let _ = filters_menu.insert(&mi, i);
+                    filter_items.push((mi, f.id.clone()));
+                }
+                if !list.is_empty() { let _ = wake.send(()); }
+            }
             tao::event::Event::UserEvent(UserEvent::SignInCode(code)) => {
                 let menu = Menu::new();
                 let _ = menu.append_items(&[
@@ -489,6 +591,8 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                 signing_in = false;
                 match r.and_then(|c| save_creds(&c).map(|_| c)) {
                     Ok(c) => {
+                        let (p, c2) = (proxy.clone(), c.clone());
+                        std::thread::spawn(move || { if let Ok(l) = get_filters(&c2) { let _ = p.send_event(UserEvent::Filters(l)); } });
                         *creds.lock().unwrap() = Some(c);
                         first = true;
                         seen.clear();
@@ -541,6 +645,9 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                     }
                     save_state(&state);
                     if let Some(f) = &last_feed { let _ = proxy.send_event(UserEvent::Feed(f.clone())); }
+                } else if e.id == new_filter_id || filter_items.iter().any(|(mi, _)| *mi.id() == e.id) {
+                    let editing = filter_items.iter().find(|(mi, _)| *mi.id() == e.id).map(|(_, f)| f.clone());
+                    if let Some(c) = creds.lock().unwrap().clone() { edit_filter(c, editing, proxy.clone()); }
                 } else if e.id == ids.sign_out {
                     clear_creds();
                     *creds.lock().unwrap() = None;

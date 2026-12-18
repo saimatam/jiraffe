@@ -3,6 +3,7 @@ import { resolveToken } from './tokens.js';
 import { start, poll, brokerOp } from './signin.js';
 import { jiraMentions } from './mentions.js';
 import { related } from './related.js';
+import { getFilters, saveFilters, filterItems, filterMeta } from './filters.js';
 export { onMention } from './mentions.js';
 
 // Things that need the user's attention. Each rule is a JQL query run for the given account.
@@ -85,6 +86,15 @@ export const feed = async (req) => {
   const accountId = await resolveToken(auth.replace(/^Bearer\s+/i, ''));
   if (!accountId) return json(401, { error: 'not signed in' });
 
+  if (op(req) === 'filterMeta') return json(200, await filterMeta(accountId));
+  if (op(req) === 'filters') {
+    if (req.method !== 'POST') return json(200, { filters: await getFilters(accountId) });
+    let body = {};
+    try { body = JSON.parse(req.body || '{}'); } catch {}
+    const r = await saveFilters(accountId, body.filters);
+    return json(r.error ? 400 : 200, r);
+  }
+
   const items = new Map();
   for (const rule of RULES) {
     const res = await api.asUser(accountId).requestJira(route`/rest/api/3/search/jql`, {
@@ -118,6 +128,7 @@ export const feed = async (req) => {
   const site = info.ok ? (await info.json()).baseUrl : null;
   for (const m of await jiraMentions(accountId, site)) items.set(m.id, m);
   for (const m of await confluenceMentions(accountId, site)) items.set(m.id, m);
+  for (const f of await filterItems(accountId)) items.set(f.id, f);
   // Related info across Atlassian apps for each Jira issue (cached; capped to keep calls low).
   const list = [...items.values()];
   await Promise.all(list.filter((i) => i.issueId).slice(0, 15).map(async (i) => { i.related = await related(accountId, i.issueId, site); }));
