@@ -3,7 +3,7 @@ import { kvs } from '@forge/kvs';
 
 // User-defined JQL filters, stored per user so they follow them across devices.
 const MAX_FILTERS = 10;
-const MAX_JQL = 1000;
+const MAX_JQL = 10000;
 const key = (accountId) => `filters:${accountId}`;
 
 export async function getFilters(accountId) {
@@ -22,7 +22,7 @@ export async function saveFilters(accountId, list) {
     name: String(f.name ?? '').trim().slice(0, 60),
     jql: clean(f.jql),
     // The Mac editor's drop-down state, so a filter reopens the way it was built.
-    builder: f.builder && JSON.stringify(f.builder).length <= 8000 ? f.builder : null,
+    builder: f.builder && JSON.stringify(f.builder).length <= 20000 ? f.builder : null,
   }));
   for (const f of filters) {
     if (!f.name || !f.jql) return { error: 'Each filter needs a name and a JQL query.' };
