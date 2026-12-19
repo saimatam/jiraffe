@@ -11,7 +11,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIconBuilder};
 
 const POLL: Duration = Duration::from_secs(120);
@@ -425,23 +425,13 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
     let prefs_item = MenuItem::new("Preferences…", true, None);
     let ids = Ids { quit: quit.id().clone(), sign_in: sign_in_item.id().clone(), sign_out: sign_out.id().clone(), switch_site: switch_site.id().clone(), prefs_dialog: prefs_item.id().clone() };
 
-    // Preferences submenu: one checkbox per alert kind, plus related work.
+    // Alert types, related work and retention are all set in the Preferences… dialog.
     let mut prefs = load_prefs();
-    let prefs_menu = Submenu::new("Preferences", true);
-    let kind_checks: Vec<(String, CheckMenuItem)> = KINDS.iter()
-        .map(|(k, l)| (k.to_string(), CheckMenuItem::new(*l, true, prefs.wants(k), None))).collect();
-    let related_check = CheckMenuItem::new(RELATED_LABEL, true, !prefs.hide_related, None);
-    for (_, c) in &kind_checks { let _ = prefs_menu.append(c); }
-    let keep_menu = Submenu::new("Delete alerts after", true);
-    let keep_checks: Vec<(u64, CheckMenuItem)> = KEEP_CHOICES.iter()
-        .map(|d| (*d, CheckMenuItem::new(if *d == 1 { "1 day".to_string() } else { format!("{d} days") }, true, prefs.keep_days() == *d, None))).collect();
-    for (_, c) in &keep_checks { let _ = keep_menu.append(c); }
-    let filters_menu = Submenu::new("My JQL filters", true);
+    let filters_menu = Submenu::new("JQL filters", true);
     let new_filter = MenuItem::new("New filter…", true, None);
     let new_filter_id = new_filter.id().clone();
     let mut filter_items: Vec<(MenuItem, String)> = vec![];
     let _ = filters_menu.append(&new_filter);
-    let _ = prefs_menu.append_items(&[&PredefinedMenuItem::separator(), &filters_menu, &related_check, &keep_menu, &PredefinedMenuItem::separator(), &prefs_item]);
     // Load the user's filters into the menu in the background.
     if let Some(c) = creds.lock().unwrap().clone() {
         let p = proxy.clone();
@@ -572,7 +562,7 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                     }
                 }
                 let who = creds.lock().unwrap().as_ref().map(|c| c.site.trim_start_matches("https://").to_string()).unwrap_or_default();
-                let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &MenuItem::new(format!("Site: {who}"), false, None), &prefs_menu, &switch_site, &sign_out, &quit]);
+                let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &filters_menu, &prefs_item, &PredefinedMenuItem::separator(), &MenuItem::new(format!("Site: {who}"), false, None), &switch_site, &sign_out, &quit]);
                 set_menu(&tray, menu, !items.is_empty(), format!("Jiraffe: {} item(s)", items.len()));
             }
             tao::event::Event::UserEvent(UserEvent::Filters(list)) => {
@@ -625,23 +615,7 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                     }
                 } else if e.id == ids.prefs_dialog {
                     if let Some(p) = prefs_dialog(&prefs) { prefs = p; save_prefs(&prefs); }
-                    for (k, c) in &kind_checks { c.set_checked(prefs.wants(k)); }
-                    related_check.set_checked(!prefs.hide_related);
-                    for (d, c) in &keep_checks { c.set_checked(*d == prefs.keep_days()); }
                     let _ = wake.send(());
-                } else if let Some((k, c)) = kind_checks.iter().find(|(_, c)| *c.id() == e.id) {
-                    if c.is_checked() { prefs.off.remove(k); } else { prefs.off.insert(k.clone()); }
-                    save_prefs(&prefs);
-                    let _ = wake.send(());
-                } else if e.id == *related_check.id() {
-                    prefs.hide_related = !related_check.is_checked();
-                    save_prefs(&prefs);
-                    let _ = wake.send(());
-                } else if let Some((d, _)) = keep_checks.iter().find(|(_, c)| *c.id() == e.id) {
-                    prefs.keep_days = Some(*d);
-                    save_prefs(&prefs);
-                    for (k, c) in &keep_checks { c.set_checked(*k == *d); }
-                    if let Some(f) = &last_feed { let _ = proxy.send_event(UserEvent::Feed(f.clone())); }
                 } else if let Some((_, a)) = actions.iter().find(|(id, _)| *id == e.id) {
                     match a {
                         Action::Pin(id) => {
