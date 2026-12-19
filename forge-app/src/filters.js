@@ -22,7 +22,7 @@ export async function saveFilters(accountId, list) {
     name: String(f.name ?? '').trim().slice(0, 60),
     jql: clean(f.jql),
     // The Mac editor's drop-down state, so a filter reopens the way it was built.
-    builder: f.builder && JSON.stringify(f.builder).length <= 4000 ? f.builder : null,
+    builder: f.builder && JSON.stringify(f.builder).length <= 8000 ? f.builder : null,
   }));
   for (const f of filters) {
     if (!f.name || !f.jql) return { error: 'Each filter needs a name and a JQL query.' };

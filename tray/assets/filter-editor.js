@@ -28,19 +28,22 @@ const options = (f) => f.kind === 'date' ? DATE_OPTS.map(([label, value]) => ({ 
   : f.fixed || (INPUT.meta[f.list] || []);
 
 // ---- state -------------------------------------------------------------------------------
-// builder = { match: 'all'|'any' (between groups), groups: [{ match, rows: [{field, op, value}] }], advanced }
-// Filters saved before groups existed ({ match, rows }) open as a single group.
+// builder = { tree, advanced }. tree is a group: { type: 'group', match: 'all'|'any', children },
+// where each child is a condition { type: 'cond', field, op, value } or another group.
+// Older formats ({ match, rows } and { match, groups }) are converted when opened.
 const start = INPUT.filter || {};
 const builder = start.builder || {};
-const MAX_GROUPS = 5, MAX_CONDITIONS = 20;
-let groups = builder.groups && builder.groups.length ? builder.groups
-  : builder.rows && builder.rows.length ? [{ match: builder.match === 'any' ? 'any' : 'all', rows: builder.rows }]
-  : start.jql ? [] : [{ match: 'all', rows: [{ field: 'assignee', op: 'is', value: 'currentUser()' }] }];
-let matchAll = builder.groups ? builder.match !== 'any' : true;
-let advanced = !!builder.advanced || (!!start.jql && !builder.rows && !builder.groups);
+const MAX_DEPTH = 3, MAX_CONDITIONS = 20;
+const cond = (r) => ({ type: 'cond', field: r.field, op: r.op, value: r.value });
+const newCond = () => ({ type: 'cond', field: 'statusCategory', op: 'is not', value: 'Done' });
+const grp = (match, children) => ({ type: 'group', match: match === 'any' ? 'any' : 'all', children });
+let tree = builder.tree
+  || (builder.groups ? grp(builder.match, builder.groups.map((g) => grp(g.match, (g.rows || []).map(cond))))
+  : builder.rows ? grp(builder.match, builder.rows.map(cond))
+  : grp('all', start.jql ? [] : [{ type: 'cond', field: 'assignee', op: 'is', value: 'currentUser()' }]));
+let advanced = !!builder.advanced || (!!start.jql && !builder.rows && !builder.groups && !builder.tree);
 const isNew = !INPUT.filter;
-const newRow = () => ({ field: 'statusCategory', op: 'is not', value: 'Done' });
-const conditionCount = () => groups.reduce((n, g) => n + g.rows.length, 0);
+const countConds = (n) => n.type === 'cond' ? 1 : n.children.reduce((a, c) => a + countConds(c), 0);
 
 function quote(v) { return `"${String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`; }
 function condition(r) {
@@ -50,28 +53,25 @@ function condition(r) {
   const v = f.kind === 'date' || /\(\)$/.test(r.value) ? r.value : quote(r.value);
   return `${f.jql} ${OP_JQL[r.op] || '='} ${v}`;
 }
-// Each group's conditions are joined by its own AND/OR and wrapped in parentheses when
-// there is more than one group; the groups are then joined by the top-level AND/OR.
-function buildJql() {
-  const parts = [];
-  for (const g of groups) {
-    const c = g.rows.map(condition).filter(Boolean);
-    if (!c.length) continue;
-    parts.push(c.join(g.match === 'any' ? ' OR ' : ' AND '));
-  }
-  if (parts.length === 1) return parts[0];
-  return parts.map((p) => `(${p})`).join(matchAll ? ' AND ' : ' OR ');
+// A group joins its parts with its own AND/OR; nested groups with more than one part are
+// wrapped in parentheses, so the JQL follows the tree exactly.
+function jqlOf(node, isRoot) {
+  const parts = node.children.map((c) => (c.type === 'cond' ? condition(c) : jqlOf(c, false))).filter(Boolean);
+  if (!parts.length) return null;
+  const s = parts.join(node.match === 'any' ? ' OR ' : ' AND ');
+  return !isRoot && parts.length > 1 ? `(${s})` : s;
 }
+function buildJql() { return jqlOf(tree, true) || ''; }
 
 // ---- window ------------------------------------------------------------------------------
 // The editor is the accessory view of a standard alert: alert.runModal handles activation
 // and event delivery reliably (a hand-made modal window received no clicks under osascript).
-const W = 700, H = 440, ROW_H = 32, SCROLL_Y = 126, SCROLL_H = H - 84 - SCROLL_Y;
+const W = 720, H = 460, ROW_H = 32, SCROLL_Y = 126, SCROLL_H = H - 50 - SCROLL_Y, INDENT = 22;
 const app = $.NSApplication.sharedApplication;
 app.setActivationPolicy($.NSApplicationActivationPolicyAccessory);
 const alert = $.NSAlert.alloc.init;
 alert.messageText = isNew ? 'New Jiraffe filter' : 'Edit Jiraffe filter';
-alert.informativeText = 'Get notified when issues start matching these conditions. Each group is wrapped in parentheses.';
+alert.informativeText = 'Get notified when issues start matching these conditions. Groups can hold conditions and other groups; each group is wrapped in parentheses.';
 const ic = INPUT.icon ? $.NSImage.alloc.initWithContentsOfFile(INPUT.icon) : null;
 if (ic && !ic.isNil()) alert.icon = ic;
 alert.addButtonWithTitle('Save');
@@ -80,11 +80,11 @@ if (!isNew) alert.addButtonWithTitle('Delete');
 const content = $.NSView.alloc.initWithFrame($.NSMakeRect(0, 0, W, H));
 
 let result = { action: 'cancel' };
-// Control tags: g*1000 + r*10 + part for condition rows (part 1 field, 2 operator, 3 value,
-// 4 remove); g*1000 + 990 + part for group controls (1 match, 2 remove group, 3 add condition).
-const T_ADD_GROUP = 900001, T_ADVANCED = 900004, T_MATCH = 900005;
-let rowViews = []; // rowViews[g][r] = { field, op, value, isText }
-let groupViews = []; // groupViews[g] = { match }
+// Every control in the tree gets a tag = its index in `controls`, rebuilt on each render;
+// an entry says which node it belongs to and what it does.
+const T_ADVANCED = 900004;
+let controls = [];
+const reg = (entry) => controls.push(entry) - 1;
 
 // A top-down (flipped) view for the scrolling list of groups and conditions.
 ObjC.registerSubclass({
@@ -134,8 +134,6 @@ label('Name', 20, H - 32, 60, true);
 const nameField = textField(start.name || '', 90, H - 34, W - 110, 24);
 nameField.placeholderString = 'For example: Bugs in my sprint';
 
-label('Notify me about issues matching', 20, H - 68, 210, false);
-const matchPop = popup(['all of these groups', 'any of these groups'], matchAll ? 0 : 1, 230, H - 72, 200, T_MATCH);
 
 const scroll = $.NSScrollView.alloc.initWithFrame($.NSMakeRect(16, SCROLL_Y, W - 32, SCROLL_H));
 scroll.hasVerticalScroller = true;
@@ -165,70 +163,79 @@ errorLabel.lineBreakMode = $.NSLineBreakByTruncatingTail;
 errorLabel.toolTip = INPUT.error || '';
 
 
-// ---- groups and conditions (inside the scroll view) --------------------------------------
+// ---- the condition tree (inside the scroll view) ------------------------------------------
 function readRows() {
-  rowViews.forEach((gv, g) => gv.forEach((v, r) => {
-    if (v.value && v.isText && groups[g] && groups[g].rows[r]) groups[g].rows[r].value = v.value.stringValue.js;
-  }));
+  controls.forEach((c) => { if (c.part === 'value' && c.isText) c.node.value = c.view.stringValue.js; });
 }
 
-function renderRows(scrollTo) {
+function renderRows(focus) {
   doc.subviews.js.forEach((v) => v.removeFromSuperview);
-  rowViews = []; groupViews = [];
-  const DW = W - 50;
-  let y = 8, focusY = 0;
-  const on = !advanced;
-  groups.forEach((g, gi) => {
-    const box = $.NSBox.alloc.initWithFrame($.NSMakeRect(4, y, DW - 8, 0));
+  controls = [];
+  const DW = W - 50, on = !advanced, total = countConds(tree);
+  let y = 6, focusY = 0;
+
+  function drawGroup(g, parent, depth) {
+    const x = 4 + depth * INDENT, w = DW - x - 4;
+    const box = $.NSBox.alloc.initWithFrame($.NSMakeRect(x, y, w, 0));
     box.boxType = $.NSBoxCustom; box.cornerRadius = 8; box.borderWidth = 1;
-    box.borderColor = $.NSColor.separatorColor; box.fillColor = $.NSColor.clearColor;
+    box.borderColor = $.NSColor.separatorColor;
+    box.fillColor = depth % 2 ? $.NSColor.colorWithWhiteAlpha(0.5, 0.06) : $.NSColor.clearColor;
     box.titlePosition = $.NSNoTitle;
     doc.addSubview(box);
     const top = y;
     y += 6;
-    label(`Group ${gi + 1}: match`, 14, y + 4, 120, true, doc);
-    const m = popup(['all of these conditions', 'any of these conditions'], g.match === 'any' ? 1 : 0, 134, y, 210, gi * 1000 + 991, doc);
-    m.enabled = on;
-    if (groups.length > 1) { const rg = button('Remove group', DW - 140, y - 3, 124, gi * 1000 + 992, doc); rg.enabled = on; }
-    groupViews.push({ match: m });
-    y += ROW_H;
-    const gv = [];
-    g.rows.forEach((r, ri) => {
-      const f = field(r.field), base = gi * 1000 + ri * 10;
-      const fieldPop = popup(FIELDS.map((x) => x.label), FIELDS.indexOf(f), 14, y, 146, base + 1, doc);
-      if (!f.ops.includes(r.op)) r.op = f.ops[0];
-      const opPop = popup(f.ops, f.ops.indexOf(r.op), 164, y, 110, base + 2, doc);
-      let value = null, isText = false;
-      if (r.op !== 'is empty') {
+    const cx = x + 8;
+    label(depth === 0 ? 'Match' : 'Group: match', cx, y + 4, depth === 0 ? 50 : 96, true, doc);
+    const mx = cx + (depth === 0 ? 52 : 98);
+    const m = popup(['all of the following', 'any of the following'], g.match === 'any' ? 1 : 0, mx, y, 180, 0, doc);
+    m.tag = reg({ node: g, part: 'match', view: m }); m.enabled = on;
+    let bx = x + w - 8;
+    if (parent) {
+      bx -= 80; const rm = button('Remove', bx, y - 3, 80, reg({ node: g, parent, part: 'remove' }), doc); rm.enabled = on;
+    }
+    if (depth < MAX_DEPTH) {
+      bx -= 90; const ag = button('+ Group', bx, y - 3, 90, reg({ node: g, part: 'addGroup' }), doc);
+      ag.enabled = on && total < MAX_CONDITIONS;
+    }
+    bx -= 110; const ac = button('+ Condition', bx, y - 3, 110, reg({ node: g, part: 'addCond' }), doc);
+    ac.enabled = on && total < MAX_CONDITIONS;
+    y += ROW_H + 2;
+    g.children.forEach((c) => {
+      if (c.type === 'group') { drawGroup(c, g, depth + 1); return; }
+      const f = field(c.field), rx = cx, valueW = Math.max(110, w - 16 - 140 - 104 - 52);
+      const fp = popup(FIELDS.map((q) => q.label), FIELDS.indexOf(f), rx, y, 136, 0, doc);
+      fp.tag = reg({ node: c, part: 'field', view: fp });
+      if (!f.ops.includes(c.op)) c.op = f.ops[0];
+      const op = popup(f.ops, f.ops.indexOf(c.op), rx + 140, y, 100, 0, doc);
+      op.tag = reg({ node: c, part: 'op', view: op });
+      let value = null;
+      if (c.op !== 'is empty') {
         if (f.kind === 'text') {
-          value = textField(r.value || '', 278, y + 1, 300, 24, base + 3, doc);
+          value = textField(c.value || '', rx + 244, y + 1, valueW, 24, undefined, doc);
           value.placeholderString = f.id === 'text' ? 'words to search for' : 'label';
-          isText = true;
+          value.target = target; value.action = 'act:';
+          value.tag = reg({ node: c, part: 'value', view: value, isText: true });
         } else {
           const opts = options(f);
-          let idx = opts.findIndex((o) => o.value === r.value);
-          if (idx < 0) { idx = 0; r.value = opts[0] ? opts[0].value : ''; }
-          value = popup(opts.map((o) => o.label), idx, 278, y, 300, base + 3, doc);
+          let idx = opts.findIndex((o) => o.value === c.value);
+          if (idx < 0) { idx = 0; c.value = opts[0] ? opts[0].value : ''; }
+          value = popup(opts.map((o) => o.label), idx, rx + 244, y, valueW, 0, doc);
+          value.tag = reg({ node: c, part: 'value', view: value });
         }
       }
-      const remove = button('−', 584, y - 3, 40, base + 4, doc);
-      [fieldPop, opPop, value, remove].forEach((c) => { if (c) c.enabled = on; });
-      gv.push({ field: fieldPop, op: opPop, value, isText });
+      const rm = button('−', rx + 248 + valueW, y - 3, 40, reg({ node: c, parent: g, part: 'remove' }), doc);
+      [fp, op, value, rm].forEach((q) => { if (q) q.enabled = on; });
       y += ROW_H;
     });
-    rowViews.push(gv);
-    const add = button('+ Condition', 10, y - 2, 120, gi * 1000 + 993, doc);
-    add.enabled = on && conditionCount() < MAX_CONDITIONS;
-    y += ROW_H + 4;
-    box.frame = $.NSMakeRect(4, top, DW - 8, y - top - 4);
-    if (scrollTo === gi) focusY = y;
+    if (!g.children.length) { label('Empty group: add a condition or a group.', cx, y + 2, 300, false, doc); y += 26; }
     y += 6;
-  });
-  const ag = button('+ Add group', 4, y, 130, T_ADD_GROUP, doc);
-  ag.enabled = on && groups.length < MAX_GROUPS && conditionCount() < MAX_CONDITIONS;
-  y += ROW_H + 8;
+    box.frame = $.NSMakeRect(x, top, w, y - top);
+    if (focus === g) focusY = y;
+    y += 6;
+  }
+
+  drawGroup(tree, null, 0);
   doc.frame = $.NSMakeRect(0, 0, DW, Math.max(y, SCROLL_H));
-  if (scrollTo === 'end') focusY = y;
   if (focusY) doc.scrollRectToVisible($.NSMakeRect(0, Math.max(0, focusY - 40), 10, 40));
   refreshPreview();
 }
@@ -242,8 +249,6 @@ function refreshPreview() {
 
 function onAction(tag) {
   readRows();
-  if (tag === T_ADD_GROUP) { groups.push({ match: 'all', rows: [newRow()] }); renderRows('end'); return; }
-  if (tag === T_MATCH) { matchAll = matchPop.indexOfSelectedItem === 0; refreshPreview(); return; }
   if (tag === T_ADVANCED) {
     advanced = advCheck.state === $.NSControlStateValueOn;
     jqlField.editable = advanced;
@@ -251,32 +256,25 @@ function onAction(tag) {
     renderRows();
     return;
   }
-  const gi = Math.floor(tag / 1000), rest = tag % 1000, g = groups[gi];
-  if (!g) return;
-  if (rest >= 990) {
-    const part = rest - 990;
-    if (part === 1) { g.match = groupViews[gi].match.indexOfSelectedItem === 1 ? 'any' : 'all'; refreshPreview(); }
-    else if (part === 2) { groups.splice(gi, 1); renderRows(); }
-    else if (part === 3 && conditionCount() < MAX_CONDITIONS) { g.rows.push(newRow()); renderRows(gi); }
-    return;
-  }
-  const ri = Math.floor(rest / 10), part = rest % 10, r = g.rows[ri], v = (rowViews[gi] || [])[ri];
-  if (!r || !v) return;
-  if (part === 1) {
-    r.field = FIELDS[v.field.indexOfSelectedItem].id; r.op = field(r.field).ops[0]; r.value = '';
-    renderRows();
-  } else if (part === 2) {
-    const wasEmpty = r.op === 'is empty';
-    r.op = field(r.field).ops[v.op.indexOfSelectedItem];
-    if (wasEmpty !== (r.op === 'is empty')) renderRows(); else refreshPreview();
-  } else if (part === 3 && !v.isText) {
-    const opts = options(field(r.field));
-    r.value = (opts[v.value.indexOfSelectedItem] || {}).value || '';
-    refreshPreview();
-  } else if (part === 4) {
-    g.rows.splice(ri, 1);
-    if (!g.rows.length && groups.length > 1) groups.splice(gi, 1);
-    renderRows();
+  const c = controls[tag];
+  if (!c) return;
+  const n = c.node, total = countConds(tree);
+  switch (c.part) {
+    case 'match': n.match = c.view.indexOfSelectedItem === 1 ? 'any' : 'all'; refreshPreview(); break;
+    case 'addCond': if (total < MAX_CONDITIONS) { n.children.push(newCond()); renderRows(n); } break;
+    case 'addGroup': if (total < MAX_CONDITIONS) { const g = grp('any', [newCond()]); n.children.push(g); renderRows(g); } break;
+    case 'remove': c.parent.children.splice(c.parent.children.indexOf(n), 1); renderRows(); break;
+    case 'field': n.field = FIELDS[c.view.indexOfSelectedItem].id; n.op = field(n.field).ops[0]; n.value = ''; renderRows(); break;
+    case 'op': {
+      const wasEmpty = n.op === 'is empty';
+      n.op = field(n.field).ops[c.view.indexOfSelectedItem];
+      if (wasEmpty !== (n.op === 'is empty')) renderRows(); else refreshPreview();
+      break;
+    }
+    case 'value':
+      if (!c.isText) { const opts = options(field(n.field)); n.value = (opts[c.view.indexOfSelectedItem] || {}).value || ''; }
+      refreshPreview();
+      break;
   }
 }
 
@@ -284,7 +282,7 @@ function saveResult() {
   readRows();
   const name = nameField.stringValue.js.trim();
   const jql = advanced ? jqlField.stringValue.js.trim() : buildJql();
-  const filter = { name, jql, builder: { match: matchAll ? 'all' : 'any', groups, advanced } };
+  const filter = { name, jql, builder: { tree, advanced } };
   if (!name) return { action: 'invalid', error: 'Give the filter a name.', ...filter };
   if (!jql) return { action: 'invalid', error: 'Add at least one condition.', ...filter };
   return { action: 'save', ...filter };
