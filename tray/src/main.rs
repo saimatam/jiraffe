@@ -648,6 +648,19 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                 match msg.kind.as_str() {
                     "ready" => if let Some(c) = c { fetch_map(c, window_id, m.key.clone(), proxy.clone()); },
                     "expand" if is_issue_key(&msg.key) => if let Some(c) = c { fetch_map(c, window_id, msg.key, proxy.clone()); },
+                    "map" if is_issue_key(&msg.key) => {
+                        if let Some(existing) = maps.values().find(|w| w.key == msg.key) { existing.window.set_focus(); }
+                        else if let Some(w) = open_map_window(elwt, &msg.key, &proxy) { maps.insert(w.window.id(), w); }
+                    }
+                    "copy" if msg.url.starts_with("https://") => {
+                        // Copy to the clipboard with the system's own tool.
+                        #[cfg(target_os = "macos")]
+                        if let Ok(mut child) = std::process::Command::new("pbcopy").stdin(std::process::Stdio::piped()).spawn() {
+                            use std::io::Write;
+                            if let Some(stdin) = child.stdin.as_mut() { let _ = stdin.write_all(msg.url.as_bytes()); }
+                            let _ = child.wait();
+                        }
+                    }
                     "open" if msg.url.starts_with("https://") => {
                         eprintln!("{} map open: {}", stamp(), msg.url);
                         let _ = open::that(&msg.url);

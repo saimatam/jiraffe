@@ -21,6 +21,14 @@
   button:hover { background: #38414a; }
   #search { background: #22272b; color: #fff; border: 1px solid #454f59; border-radius: 6px; padding: 4px 8px; width: 180px; }
   #help { position: absolute; left: 16px; bottom: 10px; font-size: 12px; color: #8c9bab; }
+  #menu { position: absolute; display: none; min-width: 230px; background: #282e33; border: 1px solid #454f59;
+    border-radius: 8px; padding: 4px; box-shadow: 0 8px 24px #0009; z-index: 10; }
+  #menu .head { padding: 6px 10px 6px; font-size: 12px; color: #9fadbc; border-bottom: 1px solid #38414a; margin-bottom: 4px;
+    max-width: 320px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #menu .item { padding: 6px 10px; border-radius: 5px; cursor: pointer; color: #dee4ea; }
+  #menu .item:hover, #menu .item.sel { background: #0c66e4; color: #fff; }
+  #menu .key { float: right; color: #8c9bab; font-size: 11px; margin-left: 16px; }
+  #menu .item:hover .key { color: #dde; }
   #status { position: absolute; right: 16px; bottom: 10px; font-size: 12px; color: #8c9bab; }
   .hit rect { stroke: #f5cd47 !important; stroke-width: 3; }
 </style></head>
@@ -29,8 +37,9 @@
   <input id="search" placeholder="Find in map">
   <button id="fit">Fit</button><button id="png">Save PNG…</button></div>
 <svg id="svg"><g id="view"><g id="edges"></g><g id="nodes"></g></g></svg>
-<div id="help">Click an item to open it · click a branch to hide or show it · ↗ opens the full list · double-click an issue to expand it · drag to pan · scroll or pinch to zoom · grey = nothing found or couldn't check</div>
+<div id="help">Click an item for options (⌘-click opens it) · click a branch to hide or show it · ↗ opens the full list · double-click an issue to expand it · drag to pan · scroll or pinch to zoom · grey = nothing found or couldn't check</div>
 <div id="status"></div>
+<div id="menu"></div>
 <script>
 const COLORS = { issue: '#0c66e4', parent: '#0c66e4', children: '#0c66e4', links: '#1f845a', confluence: '#1d7afc',
   prs: '#6e5dc6', goals: '#22a06b', more: '#454f59' };
@@ -116,7 +125,7 @@ function render() {
     }
     if (sub) { const s = el('text', { class: 'sub', 'text-anchor': 'middle', y: 13 }, g); s.textContent = sub; }
     const hint = n.kind === 'branch' && !n.empty ? `\nClick to ${n.collapsed ? 'show' : 'hide'} items${n.open && n.open.length ? ' · ⌘-click or ↗ to open the full list' : ''}`
-      : n.key && !n.expanded ? '\nClick to open · double-click to expand' : n.url ? '\nClick to open' : '';
+      : n.url ? '\nClick for options · ⌘-click to open' + (n.key && !n.expanded ? ' · double-click to expand' : '') : '';
     const title = el('title', {}, g); title.textContent = n.label + (n.sub ? `\n${n.sub}` : '') + hint;
     if (n.kind === 'branch' && n.empty) g.style.cursor = 'default';
     g.addEventListener('click', (e) => {
@@ -127,9 +136,12 @@ function render() {
         n.collapsed = !n.collapsed; render();
         return;
       }
-      if (n.url) openUrl(n.url);
+      if (!n.url) return;
+      if (e.metaKey) { openUrl(n.url); return; }
+      showMenu(n, e.clientX, e.clientY);
     });
-    g.addEventListener('dblclick', (e) => { e.stopPropagation(); if (n.key && !n.expanded && n.kind === 'item') expand(n); });
+    g.addEventListener('contextmenu', (e) => { e.preventDefault(); e.stopPropagation(); if (n.url) showMenu(n, e.clientX, e.clientY); });
+    g.addEventListener('dblclick', (e) => { e.stopPropagation(); hideMenu(); if (n.key && !n.expanded && n.kind === 'item') expand(n); });
     n.g = g;
     if (!n.collapsed) for (const c of n.children || []) draw(c, n);
   };
@@ -140,6 +152,41 @@ function render() {
 // (This works even if the message channel to the tray doesn't.) Several links are spaced out.
 function openUrl(u) { if (/^https?:\/\//.test(u)) window.location.href = u; }
 function openAll(n) { n.open.forEach((o, i) => setTimeout(() => openUrl(o.url), i * 150)); }
+
+// The menu shown when an item is clicked.
+const menu = $('menu');
+function hideMenu() { menu.style.display = 'none'; }
+function showMenu(n, x, y) {
+  const isIssue = !!n.key;
+  const name = isIssue ? n.key : 'item';
+  const where = isIssue ? 'Jira' : /\/wiki\//.test(n.url) ? 'Confluence' : /github\.com/.test(n.url) ? 'GitHub'
+    : /bitbucket\.org/.test(n.url) ? 'Bitbucket' : /gitlab/.test(n.url) ? 'GitLab' : 'the browser';
+  const entries = [[`Open in ${where}`, '⌘-click', () => openUrl(n.url)]];
+  if (isIssue && n !== root) {
+    if (n.expanded && n.children && n.children.length) entries.push(['Hide its related work', '', () => { n.children = []; n.expanded = false; render(); }]);
+    else if (!n.expanded) entries.push(['Show its mind map here', 'double-click', () => expand(n)]);
+  }
+  if (isIssue && n !== root) entries.push(['Open its mind map in a new window', '', () => post({ type: 'map', key: n.key })]);
+  entries.push(['Copy link', '', () => post({ type: 'copy', url: n.url })]);
+  menu.innerHTML = '';
+  const head = document.createElement('div'); head.className = 'head'; head.textContent = n.label; menu.appendChild(head);
+  entries.forEach(([label, key, fn]) => {
+    const d = document.createElement('div'); d.className = 'item';
+    d.textContent = label;
+    if (key) { const k = document.createElement('span'); k.className = 'key'; k.textContent = key; d.appendChild(k); }
+    d.addEventListener('mousedown', (e) => e.stopPropagation());
+    d.addEventListener('click', (e) => { e.stopPropagation(); hideMenu(); fn(); });
+    menu.appendChild(d);
+  });
+  menu.style.display = 'block';
+  const r = menu.getBoundingClientRect();
+  menu.style.left = Math.min(x, innerWidth - r.width - 8) + 'px';
+  menu.style.top = Math.min(y, innerHeight - r.height - 8) + 'px';
+}
+menu.addEventListener('mousedown', (e) => e.stopPropagation());
+window.addEventListener('mousedown', hideMenu);
+window.addEventListener('keydown', (e) => { if (e.key === 'Escape') hideMenu(); });
+window.addEventListener('wheel', hideMenu, { passive: true });
 
 function expand(n) {
   n.expanded = true; n.loading = true;
