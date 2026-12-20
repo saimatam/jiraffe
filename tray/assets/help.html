@@ -45,7 +45,7 @@
 
 <section id="welcome"><h2>Welcome to Jiraffe</h2>
 <p>Jiraffe is a small app that lives in your Mac's menu bar (look for the yellow giraffe). It watches Jira and Confluence for you and only speaks up when something needs your attention, so you don't have to keep a browser tab open or wade through notification emails.</p>
-<p>When something needs you, Jiraffe shows a macOS notification and puts a red dot on the giraffe. Click the giraffe to see everything that's waiting, grouped by reason.</p>
+<p>When something needs you, Jiraffe shows a macOS notification and puts a red dot on the giraffe while anything is unread. Click the giraffe to see everything that's waiting, grouped by reason.</p>
 <div class="tip">Tip: use the search box on the left to find anything in this guide. Matching words are highlighted.</div>
 </section>
 
@@ -72,6 +72,7 @@
 <tr><td>Pinned (n)</td><td>Alerts you pinned. Shown only when you have some.</td></tr>
 <tr><td>Alert groups</td><td>One submenu per reason, such as <i>Overdue (2)</i> or <i>Mentioned in Jira (1)</i>. Each alert has its own submenu.</td></tr>
 <tr><td>All clear ✓</td><td>Shown when nothing needs you.</td></tr>
+<tr><td>Clear all dots</td><td>Marks every alert as read. Shown only when something is unread.</td></tr>
 <tr><td>Check now</td><td>Checks for new alerts straight away.</td></tr>
 <tr><td>JQL filters</td><td>Your own filters, and <b>New filter…</b>.</td></tr>
 <tr><td>Preferences…</td><td>Choose which alerts you get and how long they're kept.</td></tr>
@@ -81,7 +82,8 @@
 <tr><td>Sign out</td><td>Removes this Mac's key and stops checking.</td></tr>
 <tr><td>Quit Jiraffe</td><td>Stops the app until you next log in (or start it again).</td></tr>
 </table>
-<p>The giraffe gets a red dot when at least one alert is waiting. Hover over the giraffe to see how many.</p>
+<h3>Red dots</h3>
+<p>New alerts have a red dot in the menu, and so does each group that contains one. The giraffe shows a red dot while any alert is unread. A dot clears when you open the alert, show its mind map, or pin or delete it. <b>Clear all dots</b> marks everything as read. Hover over the giraffe to see how many alerts are waiting.</p>
 </section>
 
 <section id="alerts"><h2>Alerts</h2>
@@ -124,7 +126,7 @@
 <p>Choose <b>Preferences…</b> from the menu. The window has:</p>
 <ul>
   <li>A checkbox for each kind of alert. Unticked kinds are neither notified nor listed.</li>
-  <li><b>Animate the menu bar icon for new alerts</b>: the giraffe nods for about three seconds when new alerts arrive. It stays still if Reduce Motion is on in your Mac's Accessibility settings. The red dot shows whenever there are alerts.</li>
+  <li><b>Animate the menu bar icon for new alerts</b>: the giraffe nods for about three seconds when new alerts arrive. It stays still if Reduce Motion is on in your Mac's Accessibility settings.</li>
   <li><b>Show related work</b>: shows or hides the Related submenus.</li>
   <li><b>Check for notifications every … minutes</b>: how often Jiraffe checks, from 1 to 60 minutes (default 5). Out-of-range numbers are set to the nearest limit.</li>
   <li><b>Delete alerts after</b>: how many days alerts are kept.</li>

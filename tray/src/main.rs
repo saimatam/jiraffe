@@ -161,6 +161,8 @@ struct AlertState {
     #[serde(default)] first_seen: HashMap<String, u64>,
     #[serde(default)] pinned: HashMap<String, Item>,
     #[serde(default)] deleted: HashMap<String, u64>,
+    /// Alerts the user has opened or acted on (no red dot), with when.
+    #[serde(default)] read: HashMap<String, u64>,
 }
 
 fn state_path() -> std::path::PathBuf { prefs_path().with_file_name("alerts.json") }
@@ -175,7 +177,7 @@ fn save_state(st: &AlertState) {
     let _ = std::fs::write(path, serde_json::to_string(st).unwrap());
 }
 
-enum Action { Pin(String), Unpin(String), Delete(String), Map(String) }
+enum Action { Pin(String), Unpin(String), Delete(String), Map(String, String), Open(String, String) }
 
 fn prefs_path() -> std::path::PathBuf {
     #[cfg(target_os = "windows")]
@@ -500,6 +502,20 @@ fn play_nod(proxy: EventLoopProxy<UserEvent>) {
 
 fn icon(alert: bool) -> Icon { icon_frame(0, alert) }
 
+/// Small menu icon: a red dot for unread, or a blank of the same size to keep text aligned.
+fn dot_icon(unread: bool) -> tray_icon::menu::Icon {
+    let n = 32u32;
+    let mut img = image::RgbaImage::new(n, n);
+    if unread {
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let d = ((x as f32 + 0.5 - 16.0).powi(2) + (y as f32 + 0.5 - 16.0).powi(2)).sqrt();
+            if d <= 8.0 { *p = image::Rgba([230, 30, 30, 255]); }
+            else if d <= 9.0 { *p = image::Rgba([230, 30, 30, ((9.0 - d) * 255.0) as u8]); }
+        }
+    }
+    tray_icon::menu::Icon::from_rgba(img.into_raw(), n, n).unwrap()
+}
+
 fn icon_frame(frame: usize, alert: bool) -> Icon {
     let mut img = image::load_from_memory(NOD_PNGS[frame]).expect("icon png").into_rgba8();
     let (w, h) = img.dimensions();
@@ -549,6 +565,8 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
     let switch_site = MenuItem::new("Switch site…", true, None);
     let prefs_item = MenuItem::new("Preferences…", true, None);
     let check_now = MenuItem::new("Check now", true, None);
+    let clear_dots = MenuItem::new("Clear all dots", true, None);
+    let clear_dots_id = clear_dots.id().clone();
     let ids = Ids { check_now: check_now.id().clone(), help: help_item.id().clone(), quit: quit.id().clone(), sign_in: sign_in_item.id().clone(), sign_out: sign_out.id().clone(), switch_site: switch_site.id().clone(), prefs_dialog: prefs_item.id().clone() };
 
     // Alert types, related work and retention are all set in the Preferences… dialog.
@@ -573,6 +591,7 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
     let mut links: Vec<(MenuId, String)> = vec![];
     let mut signing_in = false;
     let mut alerting = false;
+    let mut current_ids: Vec<String> = vec![];
 
     let mut maps: HashMap<tao::window::WindowId, MapWindow> = HashMap::new();
     let mut help: Option<(tao::window::Window, wry::WebView)> = None;
@@ -627,6 +646,7 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                 // Forget bookkeeping for alerts that are gone from the feed and past retention.
                 state.first_seen.retain(|id, t| live.contains(id) || state.pinned.contains_key(id) || now - *t <= max_age);
                 state.deleted.retain(|id, t| live.contains(id) || now - *t <= max_age);
+                state.read.retain(|id, t| live.contains(id) || state.pinned.contains_key(id) || now - *t <= max_age);
                 save_state(&state);
                 let mut all_items: Vec<Item> = all_items.into_iter()
                     .filter(|i| !state.deleted.contains_key(&i.id))
@@ -663,7 +683,8 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                         let is_pinned = state.pinned.contains_key(&i.id);
                         let sub = Submenu::new(if is_pinned { format!("📌 {title}") } else { title.clone() }, true);
                         let open = MenuItem::new(format!("Open {}", i.key), true, None);
-                        links.push((open.id().clone(), url));
+                        actions.push((open.id().clone(), Action::Open(i.id.clone(), url)));
+                        sub.set_icon(Some(dot_icon(!state.read.contains_key(&i.id))));
                         let pin = MenuItem::new(if is_pinned { "Unpin" } else { "Pin" }, true, None);
                         actions.push((pin.id().clone(), if is_pinned { Action::Unpin(i.id.clone()) } else { Action::Pin(i.id.clone()) }));
                         let del = MenuItem::new("Delete", true, None);
@@ -671,7 +692,7 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                         let _ = sub.append_items(&[&open, &pin, &del]);
                         if is_issue_key(&i.key) {
                             let mm = MenuItem::new("Show mind map…", true, None);
-                            actions.push((mm.id().clone(), Action::Map(i.key.clone())));
+                            actions.push((mm.id().clone(), Action::Map(i.id.clone(), i.key.clone())));
                             let _ = sub.append(&mm);
                         }
                         {
@@ -694,19 +715,25 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                             None => { let s = Submenu::new(&i.reason, true); let _ = s.append(&sub); groups.push((i.reason.clone(), s)); }
                         }
                     }
+                    let unread_in = |f: &dyn Fn(&Item) -> bool| items.iter().any(|i| f(i) && !state.read.contains_key(&i.id));
                     if pinned_n > 0 {
                         pinned_group.set_text(format!("Pinned ({pinned_n})"));
+                        pinned_group.set_icon(Some(dot_icon(unread_in(&|i| state.pinned.contains_key(&i.id)))));
                         let _ = menu.append_items(&[&pinned_group, &PredefinedMenuItem::separator()]);
                     }
                     for (r, s) in &groups {
                         let n = items.iter().filter(|i| &i.reason == r && !state.pinned.contains_key(&i.id)).count();
                         s.set_text(format!("{r} ({n})"));
+                        s.set_icon(Some(dot_icon(unread_in(&|i| &i.reason == r && !state.pinned.contains_key(&i.id)))));
                         let _ = menu.append(s);
                     }
                 }
                 let who = creds.lock().unwrap().as_ref().map(|c| c.site.trim_start_matches("https://").to_string()).unwrap_or_default();
+                let unread = items.iter().any(|i| !state.read.contains_key(&i.id));
+                if unread { let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &clear_dots]); }
                 let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &check_now, &filters_menu, &prefs_item, &help_item, &PredefinedMenuItem::separator(), &MenuItem::new(format!("Site: {who}"), false, None), &switch_site, &sign_out, &quit]);
-                alerting = !items.is_empty();
+                alerting = unread;
+                current_ids = items.iter().map(|i| i.id.clone()).collect();
                 set_menu(&tray, menu, alerting, format!("Jiraffe: {} item(s)", items.len()));
             }
             tao::event::Event::WindowEvent { window_id, event: tao::event::WindowEvent::CloseRequested, .. } => {
@@ -803,7 +830,12 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                 if let Some(t) = &tray { let _ = t.set_tooltip(Some(format!("Jiraffe: can't reach Jira ({e})"))); }
             }
             tao::event::Event::UserEvent(UserEvent::Menu(e)) => {
-                if e.id == ids.check_now {
+                if e.id == clear_dots_id {
+                    let now = stamp();
+                    for id in &current_ids { state.read.insert(id.clone(), now); }
+                    save_state(&state);
+                    if let Some(f) = &last_feed { let _ = proxy.send_event(UserEvent::Feed(f.clone())); }
+                } else if e.id == ids.check_now {
                     let _ = wake.send(());
                 } else if e.id == ids.help {
                     match &help {
@@ -822,18 +854,22 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                     if let Some(p) = prefs_dialog(&prefs) { prefs = p; save_prefs(&prefs); }
                     let _ = wake.send(());
                 } else if let Some((_, a)) = actions.iter().find(|(id, _)| *id == e.id) {
+                    let read_id = match a { Action::Pin(id) | Action::Unpin(id) | Action::Delete(id) | Action::Map(id, _) | Action::Open(id, _) => id.clone() };
+                    state.read.insert(read_id, stamp());
                     match a {
+                        Action::Open(_, url) => { let _ = open::that(url); }
                         Action::Pin(id) => {
                             let item = last_feed.as_ref().and_then(|f| f.items.iter().find(|i| &i.id == id).cloned());
                             if let Some(i) = item { state.pinned.insert(id.clone(), i); }
                         }
                         Action::Unpin(id) => { state.pinned.remove(id); }
                         Action::Delete(id) => { state.pinned.remove(id); state.deleted.insert(id.clone(), stamp()); }
-                        Action::Map(key) => {
+                        Action::Map(_, key) => {
                             // Reuse an open window for the same issue.
-                            if let Some(m) = maps.values().find(|m| &m.key == key) { m.window.set_focus(); return; }
-                            if let Some(m) = open_map_window(elwt, key, &proxy) { maps.insert(m.window.id(), m); }
-                            return;
+                            match maps.values().find(|m| &m.key == key) {
+                                Some(m) => m.window.set_focus(),
+                                None => if let Some(m) = open_map_window(elwt, key, &proxy) { maps.insert(m.window.id(), m); },
+                            }
                         }
                     }
                     save_state(&state);
