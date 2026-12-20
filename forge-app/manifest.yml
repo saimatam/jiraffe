@@ -16,9 +16,15 @@ modules:
       function: on-mention
       events:
         - avi:jira:mentioned:comment
+    - key: related-issue-changed
+      function: on-issue-updated
+      events:
+        - avi:jira:updated:issue
   function:
     - key: on-mention
       handler: index.onMention
+    - key: on-issue-updated
+      handler: index.onIssueUpdated
     - key: feed
       handler: index.feed
     - key: connect-resolver

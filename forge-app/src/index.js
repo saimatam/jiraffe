@@ -5,6 +5,8 @@ import { jiraMentions } from './mentions.js';
 import { related } from './related.js';
 import { getFilters, saveFilters, filterItems, filterMeta } from './filters.js';
 export { onMention } from './mentions.js';
+export { onIssueUpdated } from './relchanges.js';
+import { refreshRelations, checkPageEdits, relatedAlerts } from './relchanges.js';
 
 // Things that need the user's attention. Each rule is a JQL query run for the given account.
 const RULES = [
@@ -129,6 +131,11 @@ export const feed = async (req) => {
   for (const m of await jiraMentions(accountId, site)) items.set(m.id, m);
   for (const m of await confluenceMentions(accountId, site)) items.set(m.id, m);
   for (const f of await filterItems(accountId)) items.set(f.id, f);
+  try {
+    await refreshRelations(accountId);
+    await checkPageEdits(accountId);
+  } catch (e) { console.warn(`related work check failed: ${e.message}`); }
+  for (const a of await relatedAlerts(accountId, site)) items.set(a.id, a);
   // Related info across Atlassian apps for each Jira issue (cached; capped to keep calls low).
   const list = [...items.values()];
   await Promise.all(list.filter((i) => i.issueId).slice(0, 15).map(async (i) => { i.related = await related(accountId, i.issueId, site); }));

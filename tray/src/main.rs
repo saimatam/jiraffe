@@ -126,6 +126,8 @@ const KINDS: &[(&str, &str)] = &[
     ("reported-updated", "Updates on issues I reported"),
     ("jira-mention", "Jira comment mentions"),
     ("mention", "Confluence mentions"),
+    ("related-issue", "Changes to issues linked to mine"),
+    ("related-page", "Edits to pages linked to my issues"),
 ];
 const RELATED_LABEL: &str = "Show related work";
 
