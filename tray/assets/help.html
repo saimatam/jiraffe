@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Jiraffe user guide</title>
+<style>
+  :root { color-scheme: light dark; --bg: #ffffff; --fg: #172b4d; --muted: #626f86; --line: #dcdfe4; --side: #f7f8f9;
+    --accent: #0c66e4; --mark: #f8e6a0; --code: #f1f2f4; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #1d2125; --fg: #dee4ea; --muted: #9fadbc; --line: #38414a; --side: #22272b;
+    --accent: #579dff; --mark: #7f5f01; --code: #2c333a; } }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+    font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  #layout { display: grid; grid-template-columns: 260px 1fr; height: 100%; }
+  nav { background: var(--side); border-right: 1px solid var(--line); overflow-y: auto; padding: 14px 12px; }
+  nav h1 { font-size: 16px; margin: 0 0 10px; display: flex; gap: 8px; align-items: center; }
+  #q { width: 100%; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); font: inherit; }
+  #count { font-size: 12px; color: var(--muted); margin: 6px 2px 10px; min-height: 16px; }
+  nav a { display: block; padding: 4px 8px; border-radius: 5px; color: var(--fg); text-decoration: none; font-size: 13px; }
+  nav a:hover { background: var(--line); }
+  nav a.hidden { display: none; }
+  nav a.sub { padding-left: 20px; color: var(--muted); }
+  main { overflow-y: auto; padding: 28px 44px 80px; }
+  main section { max-width: 820px; border-bottom: 1px solid var(--line); padding-bottom: 18px; margin-bottom: 22px; }
+  main section.hidden { display: none; }
+  h2 { font-size: 22px; margin: 0 0 10px; }
+  h3 { font-size: 16px; margin: 20px 0 6px; }
+  p, li { max-width: 74ch; }
+  code, kbd { background: var(--code); border-radius: 4px; padding: 1px 5px; font: 12.5px ui-monospace, Menlo, monospace; }
+  kbd { border: 1px solid var(--line); }
+  table { border-collapse: collapse; margin: 8px 0; }
+  td, th { border: 1px solid var(--line); padding: 5px 10px; text-align: left; vertical-align: top; }
+  th { background: var(--side); }
+  .tip { border-left: 3px solid var(--accent); padding: 6px 12px; background: var(--side); border-radius: 0 6px 6px 0; }
+  mark { background: var(--mark); color: inherit; border-radius: 2px; }
+  #none { display: none; color: var(--muted); }
+  a { color: var(--accent); }
+</style></head>
+<body>
+<div id="layout">
+<nav>
+  <h1>🦒 Jiraffe guide</h1>
+  <input id="q" type="search" placeholder="Search the guide  (⌘F)" autofocus>
+  <div id="count"></div>
+  <div id="toc"></div>
+</nav>
+<main id="content">
+
+<section id="welcome"><h2>Welcome to Jiraffe</h2>
+<p>Jiraffe is a small app that lives in your Mac's menu bar (look for the yellow giraffe). It watches Jira and Confluence for you and only speaks up when something needs your attention, so you don't have to keep a browser tab open or wade through notification emails.</p>
+<p>When something needs you, Jiraffe shows a macOS notification and puts a red dot on the giraffe. Click the giraffe to see everything that's waiting, grouped by reason.</p>
+<div class="tip">Tip: use the search box on the left to find anything in this guide. Matching words are highlighted.</div>
+</section>
+
+<section id="getting-started"><h2>Getting started</h2>
+<h3>Signing in</h3>
+<ol>
+  <li>Click the giraffe in the menu bar and choose <b>Sign in…</b>.</li>
+  <li>Type your Jira site, for example <code>acme</code> or <code>acme.atlassian.net</code>, and press OK.</li>
+  <li>Your browser opens Jira. Log in the way you normally do (password, SSO or passkey).</li>
+  <li>Jira shows a short code such as <code>ABCD-1234</code>. Check it matches the code Jiraffe shows, then click <b>Approve</b>.</li>
+  <li>Jiraffe says <i>Signed in</i> and starts checking.</li>
+</ol>
+<p>The Jiraffe app must be installed on your Jira site by an admin first. If sign-in says the site isn't set up, ask your Jira admin to install Jiraffe.</p>
+<h3>Staying signed in</h3>
+<p>You sign in once per Mac. Jiraffe keeps a device key in your macOS Keychain, so it stays signed in after restarts. Jiraffe starts automatically when you log in to your Mac.</p>
+<h3>The keychain prompt</h3>
+<p>macOS may ask whether <i>jiraffe</i> can use information stored in your keychain. Enter your Mac password and click <b>Always Allow</b>. Until you answer, Jiraffe can't check for alerts. After an update, macOS may ask once more.</p>
+</section>
+
+<section id="menu"><h2>The menu bar menu</h2>
+<p>Click the giraffe to open the menu. From top to bottom:</p>
+<table>
+<tr><th>Item</th><th>What it does</th></tr>
+<tr><td>Pinned (n)</td><td>Alerts you pinned. Shown only when you have some.</td></tr>
+<tr><td>Alert groups</td><td>One submenu per reason, such as <i>Overdue (2)</i> or <i>Mentioned in Jira (1)</i>. Each alert has its own submenu.</td></tr>
+<tr><td>All clear ✓</td><td>Shown when nothing needs you.</td></tr>
+<tr><td>Check now</td><td>Checks for new alerts straight away.</td></tr>
+<tr><td>JQL filters</td><td>Your own filters, and <b>New filter…</b>.</td></tr>
+<tr><td>Preferences…</td><td>Choose which alerts you get and how long they're kept.</td></tr>
+<tr><td>Help…</td><td>Opens this guide.</td></tr>
+<tr><td>Site: …</td><td>The Jira site you're signed in to.</td></tr>
+<tr><td>Switch site…</td><td>Sign in to a different Jira site.</td></tr>
+<tr><td>Sign out</td><td>Removes this Mac's key and stops checking.</td></tr>
+<tr><td>Quit Jiraffe</td><td>Stops the app until you next log in (or start it again).</td></tr>
+</table>
+<p>The giraffe gets a red dot when at least one alert is waiting. Hover over the giraffe to see how many.</p>
+</section>
+
+<section id="alerts"><h2>Alerts</h2>
+<p>Jiraffe checks every five minutes by default; change it in <a href="#preferences">Preferences</a>, or choose <b>Check now</b> to check at once. Each kind of alert can be turned off in <a href="#preferences">Preferences</a>.</p>
+<table>
+<tr><th>Alert</th><th>When you get it</th></tr>
+<tr><td>Newly assigned to you</td><td>An open issue was assigned to you in the last day.</td></tr>
+<tr><td>Overdue</td><td>An open issue assigned to you is past its due date.</td></tr>
+<tr><td>Due within 2 days</td><td>An open issue assigned to you is due soon.</td></tr>
+<tr><td>High priority on you</td><td>A Highest or High priority issue assigned to you was updated today.</td></tr>
+<tr><td>Your issue was updated</td><td>Someone else updated an issue you reported in the last hour.</td></tr>
+<tr><td>Mentioned in Jira</td><td>Someone @mentioned you in a Jira comment.</td></tr>
+<tr><td>Mentioned in Confluence</td><td>Someone @mentioned you on a page, blog post or comment.</td></tr>
+<tr><td>Linked issue changed</td><td>Work linked to your issues changed, see <a href="#related-alerts">Related work alerts</a>.</td></tr>
+<tr><td>Linked page edited</td><td>A Confluence page linked to your issue was edited.</td></tr>
+<tr><td>Your filter names</td><td>An issue started matching one of your <a href="#filters">JQL filters</a>.</td></tr>
+</table>
+<p>You're notified once per new alert. The first check after starting shows a single summary such as <i>3 item(s) need your attention</i> instead of one notification each.</p>
+<h3>What's in an alert's submenu</h3>
+<ul>
+  <li><b>Open KEY</b>: opens the issue or page in your browser.</li>
+  <li><b>Pin / Unpin</b>: keeps the alert at the top, see <a href="#pin-delete">Pinning and deleting</a>.</li>
+  <li><b>Delete</b>: hides the alert.</li>
+  <li><b>Show mind map…</b>: opens the <a href="#mindmap">mind map</a> for a Jira issue.</li>
+  <li><b>Related</b>: links to related work, see <a href="#related">Related work</a>.</li>
+</ul>
+</section>
+
+<section id="pin-delete"><h2>Pinning, deleting and keeping alerts</h2>
+<h3>Pin</h3>
+<p>Choose <b>Pin</b> in an alert's submenu. Pinned alerts move to <b>Pinned</b> at the top of the menu, marked 📌. They stay there even after Jira stops reporting them, and are never removed automatically. Choose <b>Unpin</b> to release one.</p>
+<h3>Delete</h3>
+<p>Choose <b>Delete</b> to hide an alert straight away. If the same situation is still true after your retention period (for example an issue that is still overdue), it can appear again.</p>
+<h3>Delete alerts after</h3>
+<p>Alerts are removed automatically after a number of days, counted from when Jiraffe first saw them: 1, 3, 7 (the default), 14 or 30 days. Change it in <a href="#preferences">Preferences</a>.</p>
+<p>Pins, deletes and timings are stored only on your Mac.</p>
+</section>
+
+<section id="preferences"><h2>Preferences</h2>
+<p>Choose <b>Preferences…</b> from the menu. The window has:</p>
+<ul>
+  <li>A checkbox for each kind of alert. Unticked kinds are neither notified nor listed.</li>
+  <li><b>Show related work</b>: shows or hides the Related submenus.</li>
+  <li><b>Check for notifications every … minutes</b>: how often Jiraffe checks, from 1 to 60 minutes (default 5). Out-of-range numbers are set to the nearest limit.</li>
+  <li><b>Delete alerts after</b>: how many days alerts are kept.</li>
+</ul>
+<p>Click <b>Save</b> to apply. Changes take effect at once. Preferences are saved on your Mac in <code>~/Library/Application Support/Jiraffe/prefs.json</code>.</p>
+</section>
+
+<section id="filters"><h2>JQL filters</h2>
+<p>Make your own alerts with filters. Jiraffe notifies you once when an issue starts matching a filter, not on every later edit, and lists matches in the menu under the filter's name.</p>
+<h3>Creating a filter</h3>
+<ol>
+  <li>Choose <b>JQL filters → New filter…</b>.</li>
+  <li>Give it a name, for example <i>Bugs in my sprint</i>.</li>
+  <li>Build conditions with the drop-downs, or tick <b>Edit the JQL directly</b> and type JQL.</li>
+  <li>Click <b>Save</b>. Jira checks the query; if it has a mistake, the window reopens with Jira's message and your input kept.</li>
+</ol>
+<p>To change or delete a filter, choose it from <b>JQL filters</b>; the editor has <b>Save</b>, <b>Cancel</b> and <b>Delete</b>.</p>
+<h3>Conditions</h3>
+<p>Each condition is a row: a field, a test and a value. Fields include Project, Status, Status category, Priority, Issue type, Assignee, Reporter, Due date, Created, Updated, Label and Text. Lists of values come from your Jira site. Use <b>+ Condition</b> to add a row and <b>−</b> to remove one.</p>
+<h3>Groups, AND and OR</h3>
+<p>The whole filter is a group with a <b>Match all / any of the following</b> choice: <i>all</i> means AND, <i>any</i> means OR. Click <b>+ Group</b> to put a group inside a group, each with its own all/any choice. Groups can be nested three levels deep. Each group becomes a pair of parentheses, for example:</p>
+<p><code>assignee = currentUser() AND (priority = "High" OR duedate &lt; 2d)</code></p>
+<p>The JQL box at the bottom always shows the query being built. The list of conditions scrolls when it gets long.</p>
+<h3>Limits</h3>
+<p>Up to 10 filters, 20 conditions per filter, and 10,000 characters of JQL. Filters are saved with your Atlassian account, so they follow you to other Macs.</p>
+</section>
+
+<section id="related"><h2>Related work</h2>
+<p>Each Jira alert's submenu lists work related to the issue, grouped by kind:</p>
+<ul>
+  <li><b>Parent</b> and <b>Child issues</b></li>
+  <li>Linked issues, grouped by link type, such as <b>Blocks</b> or <b>Is blocked by</b></li>
+  <li><b>Confluence pages</b> linked to the issue</li>
+  <li><b>Pull requests</b> and <b>Goals</b>, when your site's Teamwork Graph provides them</li>
+</ul>
+<p>Click any entry to open it. Turn the Related submenus off with <b>Show related work</b> in Preferences.</p>
+</section>
+
+<section id="related-alerts"><h2>Related work alerts</h2>
+<p>Jiraffe watches work linked to your open issues (issues assigned to you or reported by you, updated in the last 30 days) and tells you when:</p>
+<ul>
+  <li>a blocker is resolved: <i>Unblocked: MOBL-59 is Done</i></li>
+  <li>a child issue finishes: <i>Child MOBL-54 is Done</i></li>
+  <li>a linked issue changes status: <i>MOBL-12 moved to In Review</i></li>
+  <li>an issue you block changes priority</li>
+  <li>a Confluence page linked to your issue is edited (at most one alert per page per hour)</li>
+</ul>
+<p>Your own changes never alert you. Up to 30 of your issues are watched. A newly linked Confluence page can take up to 30 minutes to be watched.</p>
+</section>
+
+<section id="mindmap"><h2>Mind map</h2>
+<p>Choose <b>Show mind map…</b> in a Jira alert's submenu. A window opens with the issue in the centre and six branches around it: Parent, Child issues, Linked issues, Confluence pages, Pull requests and Goals.</p>
+<h3>Reading the map</h3>
+<ul>
+  <li>Items show their status and how they're linked, for example <i>is blocked by · Done</i>. Finished issues have a ✓ and are dimmed.</li>
+  <li>Grey, dashed branches have nothing to show. The label says why: <i>No goals</i>, <i>Not connected</i>, or <i>Unavailable</i> ⚠ when Jiraffe couldn't check.</li>
+  <li>Long branches show a <i>+N more</i> node.</li>
+</ul>
+<h3>Using the map</h3>
+<table>
+<tr><th>Action</th><th>Result</th></tr>
+<tr><td>Click an item</td><td>A menu: <b>Open in Jira / Confluence / GitHub</b>, <b>Show its mind map here</b>, <b>Open its mind map in a new window</b>, <b>Copy link</b>.</td></tr>
+<tr><td><kbd>⌘</kbd>-click an item</td><td>Opens it straight away.</td></tr>
+<tr><td>Double-click an issue</td><td>Shows its related work around it.</td></tr>
+<tr><td>Right-click an item</td><td>The same menu as a click.</td></tr>
+<tr><td>Click a branch</td><td>Hides or shows its items (▾ open, ▸ hidden).</td></tr>
+<tr><td>↗ next to a branch</td><td>Opens the full list: a Jira search for child or linked issues, or the repository's pull request list on GitHub, Bitbucket or GitLab.</td></tr>
+<tr><td>Drag</td><td>Pans the map.</td></tr>
+<tr><td>Scroll or pinch</td><td>Zooms.</td></tr>
+<tr><td>Find in map</td><td>Highlights matching items.</td></tr>
+<tr><td>Fit</td><td>Shows the whole map.</td></tr>
+<tr><td>Save PNG…</td><td>Saves a picture to your Desktop as <code>KEY-mind-map.png</code>.</td></tr>
+</table>
+<h3>Pull requests on GitHub</h3>
+<p>Clicking a pull request opens it on GitHub, Bitbucket or GitLab. The branch's ↗ opens the repository's pull requests filtered by the issue key; for several GitHub repositories under one owner it opens one cross-repository search. You need to be signed in to GitHub in your browser to see private repositories.</p>
+</section>
+
+<section id="sites"><h2>Sites and accounts</h2>
+<p>Jiraffe works with any Jira Cloud site that has the Jiraffe app installed. To change site, choose <b>Switch site…</b> and sign in again. Each Mac is connected to one site at a time.</p>
+<p>To see and disconnect your devices, open the <b>Jiraffe</b> page in Jira (Apps menu). Disconnecting a device signs it out the next time it checks.</p>
+</section>
+
+<section id="privacy"><h2>Privacy and security</h2>
+<ul>
+  <li>Jiraffe sees only what you can see in Jira and Confluence: every check runs as you.</li>
+  <li>Your Atlassian password never reaches Jiraffe. You sign in on Atlassian's own page and approve this Mac.</li>
+  <li>The device key is stored in your macOS Keychain. The server stores only a fingerprint of it.</li>
+  <li>Preferences, pins and deletes stay on your Mac. Your JQL filters are stored with the Jiraffe app on your Atlassian site so they follow you.</li>
+  <li>Jiraffe runs on Atlassian's Forge platform; your data stays within Atlassian.</li>
+</ul>
+</section>
+
+<section id="troubleshooting"><h2>Troubleshooting</h2>
+<h3>I don't get notifications</h3>
+<ul>
+  <li>Check <b>System Settings → Notifications</b> and make sure notifications are allowed for Script Editor (Jiraffe posts notifications through it).</li>
+  <li>When you're screen recording or sharing, macOS hides notifications unless <b>Allow notifications when mirroring or sharing the display</b> is on.</li>
+  <li>Check Focus modes and Do Not Disturb.</li>
+  <li>Check the alert type is ticked in <a href="#preferences">Preferences</a>.</li>
+</ul>
+<h3>Jiraffe stopped checking</h3>
+<ul>
+  <li>Look for a keychain prompt and click <b>Always Allow</b>.</li>
+  <li>Hover over the giraffe: the tooltip says if Jira can't be reached.</li>
+  <li>If the menu says <i>Not signed in</i>, your device may have been disconnected; sign in again.</li>
+</ul>
+<h3>I can't see the giraffe</h3>
+<p>On MacBooks with a notch, a crowded menu bar can hide icons behind the notch. Quit a few other menu bar apps or use a menu bar manager.</p>
+<h3>Pull requests or goals are always grey</h3>
+<p>These come from Atlassian's Teamwork Graph and need a code tool (such as GitHub for Jira) or Atlassian Goals connected to your site. <i>Unavailable</i> means the service didn't respond; Jiraffe tries again shortly.</p>
+<h3>Log file</h3>
+<p>Jiraffe writes a log to <code>~/Library/Logs/jiraffe.log</code>. It records checks, notifications and mind map actions, which helps when reporting a problem.</p>
+</section>
+
+<section id="shortcuts"><h2>Keyboard and mouse shortcuts</h2>
+<table>
+<tr><th>Where</th><th>Shortcut</th><th>Action</th></tr>
+<tr><td>This guide</td><td><kbd>⌘</kbd> <kbd>F</kbd></td><td>Search</td></tr>
+<tr><td>This guide</td><td><kbd>Esc</kbd></td><td>Clear the search</td></tr>
+<tr><td>Mind map</td><td><kbd>⌘</kbd>-click</td><td>Open an item directly</td></tr>
+<tr><td>Mind map</td><td>Double-click</td><td>Expand an issue</td></tr>
+<tr><td>Mind map</td><td><kbd>Esc</kbd></td><td>Close the item menu</td></tr>
+<tr><td>Filter editor</td><td><kbd>Return</kbd></td><td>Save</td></tr>
+<tr><td>Filter editor</td><td><kbd>Esc</kbd></td><td>Cancel</td></tr>
+</table>
+</section>
+
+<section id="uninstall"><h2>Quitting and uninstalling</h2>
+<p>Choose <b>Quit Jiraffe</b> to stop it until you next log in. To remove Jiraffe completely:</p>
+<ol>
+  <li>Choose <b>Sign out</b>, then <b>Quit Jiraffe</b>.</li>
+  <li>Delete <code>~/Library/LaunchAgents/com.jiraffe.tray.plist</code> so it no longer starts at login.</li>
+  <li>Delete the Jiraffe app and <code>~/Library/Application Support/Jiraffe</code>.</li>
+</ol>
+</section>
+
+<section id="faq"><h2>Frequently asked questions</h2>
+<h3>Does Jiraffe use a lot of battery or data?</h3>
+<p>No. It makes one small request every few minutes (five by default); the heavy lifting happens on Atlassian's servers.</p>
+<h3>Do I need to keep Jira open?</h3>
+<p>No. Jiraffe works without a browser.</p>
+<h3>Can I use it on Windows?</h3>
+<p>A Windows version is planned.</p>
+<h3>Who can see my filters?</h3>
+<p>Only you. They're stored with your account and run as you.</p>
+</section>
+
+<p id="none">No matches. Try a different word.</p>
+</main>
+</div>
+<script>
+const sections = [...document.querySelectorAll('main section')];
+const toc = document.getElementById('toc');
+sections.forEach((s) => {
+  const a = document.createElement('a'); a.href = '#' + s.id; a.textContent = s.querySelector('h2').textContent; a.dataset.id = s.id;
+  toc.appendChild(a);
+  s.querySelectorAll('h3').forEach((h, i) => {
+    h.id = h.id || `${s.id}-${i}`;
+    const b = document.createElement('a'); b.href = '#' + h.id; b.textContent = h.textContent; b.className = 'sub'; b.dataset.id = s.id;
+    toc.appendChild(b);
+  });
+});
+const original = new Map(sections.map((s) => [s, s.innerHTML])); // after the ids are set
+// In-page links scroll within the guide; web links open in the browser (the app intercepts them).
+document.addEventListener('click', (e) => {
+  const a = e.target.closest('a'); if (!a) return;
+  const href = a.getAttribute('href') || '';
+  if (href.startsWith('#')) { e.preventDefault(); const t = document.getElementById(href.slice(1)); if (t) t.scrollIntoView({ behavior: 'smooth', block: 'start' }); }
+});
+
+const q = document.getElementById('q'), count = document.getElementById('count');
+const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function highlight(node, re) {
+  for (const child of [...node.childNodes]) {
+    if (child.nodeType === 3) {
+      const text = child.nodeValue; re.lastIndex = 0;
+      if (!re.test(text)) continue;
+      const frag = document.createDocumentFragment(); let last = 0; re.lastIndex = 0; let m;
+      while ((m = re.exec(text))) { frag.append(text.slice(last, m.index)); const mk = document.createElement('mark'); mk.textContent = m[0]; frag.append(mk); last = m.index + m[0].length; }
+      frag.append(text.slice(last)); child.replaceWith(frag);
+    } else if (child.nodeType === 1 && !['SCRIPT', 'STYLE'].includes(child.tagName)) highlight(child, re);
+  }
+}
+function search() {
+  const words = q.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  let shown = 0, hits = 0;
+  sections.forEach((s) => {
+    s.innerHTML = original.get(s);
+    const text = s.textContent.toLowerCase();
+    const ok = words.every((w) => text.includes(w));
+    s.classList.toggle('hidden', !ok);
+    if (ok) {
+      shown++;
+      if (words.length) { const re = new RegExp(words.map(esc).join('|'), 'gi'); highlight(s, re); hits += s.querySelectorAll('mark').length; }
+    }
+  });
+  toc.querySelectorAll('a').forEach((a) => a.classList.toggle('hidden', document.getElementById(a.dataset.id).classList.contains('hidden')));
+  document.getElementById('none').style.display = shown ? 'none' : 'block';
+  count.textContent = words.length ? `${hits} match${hits === 1 ? '' : 'es'} in ${shown} section${shown === 1 ? '' : 's'}` : '';
+  const first = document.querySelector('main mark'); if (first) first.scrollIntoView({ block: 'center' });
+}
+q.addEventListener('input', search);
+window.addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === 'f') { e.preventDefault(); q.focus(); q.select(); }
+  if (e.key === 'Escape' && q.value) { q.value = ''; search(); }
+});
+</script>
+</body></html>

@@ -14,7 +14,6 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIconBuilder};
 
-const POLL: Duration = Duration::from_secs(120);
 const KEYCHAIN_SERVICE: &str = "com.jiraffe.tray";
 const KEYCHAIN_USER: &str = "pairing";
 /// The Forge web trigger that brokers sign-in for every site. Override with JIRAFFE_BROKER_URL.
@@ -137,14 +136,19 @@ struct Prefs {
     #[serde(default)] hide_related: bool,
     /// Alerts older than this many days are removed automatically (pinned ones stay).
     #[serde(default)] keep_days: Option<u64>,
+    /// How often to check for notifications, in minutes.
+    #[serde(default)] poll_minutes: Option<u64>,
 }
 
 const KEEP_CHOICES: &[u64] = &[1, 3, 7, 14, 30];
 const DEFAULT_KEEP_DAYS: u64 = 7;
+const DEFAULT_POLL_MINUTES: u64 = 5;
+const POLL_RANGE: (u64, u64) = (1, 60);
 
 impl Prefs {
     fn wants(&self, kind: &str) -> bool { !self.off.contains(kind) }
     fn keep_days(&self) -> u64 { self.keep_days.unwrap_or(DEFAULT_KEEP_DAYS) }
+    fn poll_minutes(&self) -> u64 { self.poll_minutes.unwrap_or(DEFAULT_POLL_MINUTES).clamp(POLL_RANGE.0, POLL_RANGE.1) }
 }
 
 /// Per-alert state kept on this Mac: when each alert was first seen, pinned alerts
@@ -207,7 +211,7 @@ if (ic && !ic.isNil()) alert.icon = ic;
 alert.informativeText = 'Notify me about:';
 alert.addButtonWithTitle('Save');
 alert.addButtonWithTitle('Cancel');
-const h = 24, w = 300, gap = 10, keepH = 36;
+const h = 24, w = 340, gap = 10, keepH = 70;
 const total = rows.length * h + gap + keepH;
 const view = $.NSView.alloc.initWithFrame($.NSMakeRect(0, 0, w, total));
 const boxes = rows.map((r, i) => {{
@@ -220,6 +224,17 @@ const boxes = rows.map((r, i) => {{
   view.addSubview(b);
   return b;
 }});
+// "Check for notifications every N minutes".
+const pl = $.NSTextField.labelWithString('Check for notifications every');
+pl.frame = $.NSMakeRect(0, 40, 190, 20);
+view.addSubview(pl);
+const poll = $.NSTextField.alloc.initWithFrame($.NSMakeRect(192, 38, 44, 24));
+poll.stringValue = String({poll});
+poll.alignment = $.NSTextAlignmentRight;
+view.addSubview(poll);
+const pu = $.NSTextField.labelWithString('minutes');
+pu.frame = $.NSMakeRect(242, 40, 90, 20);
+view.addSubview(pu);
 // "Delete alerts after" pop-up at the bottom.
 const label = $.NSTextField.labelWithString('Delete alerts after:');
 label.frame = $.NSMakeRect(0, 6, 140, 20);
@@ -233,8 +248,8 @@ alert.accessoryView = view;
 app.activateIgnoringOtherApps(true);
 alert.window.level = $.NSFloatingWindowLevel;
 if (alert.runModal != $.NSAlertFirstButtonReturn) {{ '__cancel__'; }}
-else {{ JSON.stringify({{ on: rows.filter((r, i) => boxes[i].state == $.NSControlStateValueOn).map(r => r[0]), keep: choices[pop.indexOfSelectedItem] }}); }}
-"#, rows = serde_json::Value::Array(rows), choices = serde_json::json!(KEEP_CHOICES), keep = p.keep_days(),
+else {{ JSON.stringify({{ on: rows.filter((r, i) => boxes[i].state == $.NSControlStateValueOn).map(r => r[0]), keep: choices[pop.indexOfSelectedItem], poll: Math.min({pmax}, Math.max({pmin}, parseInt(poll.stringValue.js, 10) || {pdef})) }}); }}
+"#, rows = serde_json::Value::Array(rows), choices = serde_json::json!(KEEP_CHOICES), keep = p.keep_days(), poll = p.poll_minutes(), pmin = POLL_RANGE.0, pmax = POLL_RANGE.1, pdef = DEFAULT_POLL_MINUTES,
         icon = serde_json::json!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/giraffe-1024.png")));
     let out = std::process::Command::new("osascript").args(["-l", "JavaScript", "-e", &script]).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -243,12 +258,13 @@ else {{ JSON.stringify({{ on: rows.filter((r, i) => boxes[i].state == $.NSContro
         return None;
     }
     #[derive(Deserialize)]
-    struct Answer { on: HashSet<String>, keep: u64 }
-    let Answer { on, keep } = serde_json::from_str(&text).ok()?;
+    struct Answer { on: HashSet<String>, keep: u64, poll: u64 }
+    let Answer { on, keep, poll } = serde_json::from_str(&text).ok()?;
     Some(Prefs {
         off: KINDS.iter().filter(|(k, _)| !on.contains(*k)).map(|(k, _)| k.to_string()).collect(),
         hide_related: !on.contains("__related"),
         keep_days: Some(keep),
+        poll_minutes: Some(poll.clamp(POLL_RANGE.0, POLL_RANGE.1)),
     })
 }
 
@@ -370,6 +386,27 @@ fn fetch_map(creds: Creds, window: tao::window::WindowId, key: String, proxy: Ev
     });
 }
 
+const HELP_HTML: &str = include_str!("../assets/help.html");
+
+/// The searchable user guide in its own window; web links open in the browser.
+fn open_help_window(elwt: &tao::event_loop::EventLoopWindowTarget<UserEvent>, proxy: &EventLoopProxy<UserEvent>) -> Option<(tao::window::Window, wry::WebView)> {
+    let window = tao::window::WindowBuilder::new()
+        .with_title("Jiraffe user guide")
+        .with_inner_size(tao::dpi::LogicalSize::new(1050.0, 780.0))
+        .build(elwt).ok()?;
+    let nav = proxy.clone();
+    let view = wry::WebViewBuilder::new()
+        .with_html(HELP_HTML)
+        .with_accept_first_mouse(true)
+        .with_navigation_handler(move |url: String| {
+            if url.starts_with("https://") || url.starts_with("http://") { let _ = nav.send_event(UserEvent::MapOpen(url)); return false; }
+            true
+        })
+        .build(&window).map_err(|e| eprintln!("{} help window: {e}", stamp())).ok()?;
+    window.set_focus();
+    Some((window, view))
+}
+
 struct MapWindow { window: tao::window::Window, view: wry::WebView, key: String }
 
 fn open_map_window(elwt: &tao::event_loop::EventLoopWindowTarget<UserEvent>, key: &str, proxy: &EventLoopProxy<UserEvent>) -> Option<MapWindow> {
@@ -424,7 +461,8 @@ fn spawn_poller(creds: Arc<Mutex<Option<Creds>>>, proxy: EventLoopProxy<UserEven
             },
         };
         if proxy.send_event(ev).is_err() { break; }
-        match rx.recv_timeout(POLL) { Err(RecvTimeoutError::Disconnected) => break, _ => {} }
+        let every = Duration::from_secs(load_prefs().poll_minutes() * 60);
+        match rx.recv_timeout(every) { Err(RecvTimeoutError::Disconnected) => break, _ => {} }
     });
     wake
 }
@@ -464,7 +502,7 @@ fn main() {
     run(event_loop);
 }
 
-struct Ids { quit: MenuId, sign_in: MenuId, sign_out: MenuId, switch_site: MenuId, prefs_dialog: MenuId }
+struct Ids { check_now: MenuId, help: MenuId, quit: MenuId, sign_in: MenuId, sign_out: MenuId, switch_site: MenuId, prefs_dialog: MenuId }
 
 fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
     let proxy = event_loop.create_proxy();
@@ -477,11 +515,13 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
     let wake = spawn_poller(creds.clone(), proxy.clone());
 
     let quit = MenuItem::new("Quit Jiraffe", true, None);
+    let help_item = MenuItem::new("Help…", true, None);
     let sign_in_item = MenuItem::new("Sign in…", true, None);
     let sign_out = MenuItem::new("Sign out", true, None);
     let switch_site = MenuItem::new("Switch site…", true, None);
     let prefs_item = MenuItem::new("Preferences…", true, None);
-    let ids = Ids { quit: quit.id().clone(), sign_in: sign_in_item.id().clone(), sign_out: sign_out.id().clone(), switch_site: switch_site.id().clone(), prefs_dialog: prefs_item.id().clone() };
+    let check_now = MenuItem::new("Check now", true, None);
+    let ids = Ids { check_now: check_now.id().clone(), help: help_item.id().clone(), quit: quit.id().clone(), sign_in: sign_in_item.id().clone(), sign_out: sign_out.id().clone(), switch_site: switch_site.id().clone(), prefs_dialog: prefs_item.id().clone() };
 
     // Alert types, related work and retention are all set in the Preferences… dialog.
     let mut prefs = load_prefs();
@@ -506,6 +546,7 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
     let mut signing_in = false;
 
     let mut maps: HashMap<tao::window::WindowId, MapWindow> = HashMap::new();
+    let mut help: Option<(tao::window::Window, wry::WebView)> = None;
     event_loop.run(move |event, elwt, control_flow| {
         *control_flow = ControlFlow::Wait;
         let set_menu = |tray: &Option<tray_icon::TrayIcon>, menu: Menu, alert: bool, tip: String| {
@@ -530,7 +571,7 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                 let menu = Menu::new();
                 let _ = menu.append_items(&[
                     &MenuItem::new("Not signed in", false, None),
-                    &sign_in_item, &PredefinedMenuItem::separator(), &quit,
+                    &sign_in_item, &PredefinedMenuItem::separator(), &help_item, &quit,
                 ]);
                 links.clear();
                 set_menu(&tray, menu, false, "Jiraffe: not signed in".into());
@@ -630,11 +671,12 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                     }
                 }
                 let who = creds.lock().unwrap().as_ref().map(|c| c.site.trim_start_matches("https://").to_string()).unwrap_or_default();
-                let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &filters_menu, &prefs_item, &PredefinedMenuItem::separator(), &MenuItem::new(format!("Site: {who}"), false, None), &switch_site, &sign_out, &quit]);
+                let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &check_now, &filters_menu, &prefs_item, &help_item, &PredefinedMenuItem::separator(), &MenuItem::new(format!("Site: {who}"), false, None), &switch_site, &sign_out, &quit]);
                 set_menu(&tray, menu, !items.is_empty(), format!("Jiraffe: {} item(s)", items.len()));
             }
             tao::event::Event::WindowEvent { window_id, event: tao::event::WindowEvent::CloseRequested, .. } => {
                 maps.remove(&window_id);
+                if help.as_ref().is_some_and(|(w, _)| w.id() == window_id) { help = None; }
             }
             tao::event::Event::UserEvent(UserEvent::MapOpen(url)) => {
                 eprintln!("{} map open: {url}", stamp());
@@ -726,7 +768,14 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                 if let Some(t) = &tray { let _ = t.set_tooltip(Some(format!("Jiraffe: can't reach Jira ({e})"))); }
             }
             tao::event::Event::UserEvent(UserEvent::Menu(e)) => {
-                if e.id == ids.quit {
+                if e.id == ids.check_now {
+                    let _ = wake.send(());
+                } else if e.id == ids.help {
+                    match &help {
+                        Some((w, _)) => w.set_focus(),
+                        None => help = open_help_window(elwt, &proxy),
+                    }
+                } else if e.id == ids.quit {
                     *control_flow = ControlFlow::Exit;
                 } else if e.id == ids.sign_in || e.id == ids.switch_site {
                     if !signing_in {
