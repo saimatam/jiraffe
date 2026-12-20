@@ -127,7 +127,7 @@ function render() {
         n.collapsed = !n.collapsed; render();
         return;
       }
-      if (n.url) post({ type: 'open', url: n.url });
+      if (n.url) openUrl(n.url);
     });
     g.addEventListener('dblclick', (e) => { e.stopPropagation(); if (n.key && !n.expanded && n.kind === 'item') expand(n); });
     n.g = g;
@@ -136,7 +136,10 @@ function render() {
   draw(root, null);
 }
 
-function openAll(n) { for (const o of n.open) post({ type: 'open', url: o.url }); }
+// Opening a link: navigate to it; the tray intercepts the navigation and opens the browser.
+// (This works even if the message channel to the tray doesn't.) Several links are spaced out.
+function openUrl(u) { if (/^https?:\/\//.test(u)) window.location.href = u; }
+function openAll(n) { n.open.forEach((o, i) => setTimeout(() => openUrl(o.url), i * 150)); }
 
 function expand(n) {
   n.expanded = true; n.loading = true;

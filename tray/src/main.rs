@@ -58,7 +58,7 @@ struct Feed { site: Option<String>, items: Vec<Item> }
 
 enum FetchError { SignedOut, Other(String) }
 
-enum UserEvent { MapIpc(tao::window::WindowId, String), MapData(tao::window::WindowId, String, String), Filters(Vec<Filter>), Feed(Feed), SignedOut, Error(String), Menu(MenuEvent), SignInCode(String), SignInDone(Result<Creds, String>) }
+enum UserEvent { MapOpen(String), MapIpc(tao::window::WindowId, String), MapData(tao::window::WindowId, String, String), Filters(Vec<Filter>), Feed(Feed), SignedOut, Error(String), Menu(MenuEvent), SignInCode(String), SignInDone(Result<Creds, String>) }
 
 // ---- credentials -----------------------------------------------------------------------
 
@@ -379,8 +379,19 @@ fn open_map_window(elwt: &tao::event_loop::EventLoopWindowTarget<UserEvent>, key
         .build(elwt).ok()?;
     let id = window.id();
     let p = proxy.clone();
+    let nav = proxy.clone();
     let view = wry::WebViewBuilder::new()
         .with_html(MINDMAP_HTML)
+        // One click works even when the window isn't focused.
+        .with_accept_first_mouse(true)
+        // Clicking a node navigates to its link; open web links in the browser instead.
+        .with_navigation_handler(move |url: String| {
+            if url.starts_with("https://") || url.starts_with("http://") {
+                let _ = nav.send_event(UserEvent::MapOpen(url));
+                return false;
+            }
+            true
+        })
         .with_ipc_handler(move |req: wry::http::Request<String>| { let _ = p.send_event(UserEvent::MapIpc(id, req.into_body())); })
         .build(&window).map_err(|e| eprintln!("{} map window: {e}", stamp())).ok()?;
     window.set_focus();
@@ -510,6 +521,10 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                 let _ = menu.append_items(&[&MenuItem::new("Checking…", false, None), &PredefinedMenuItem::separator(), &quit]);
                 tray = Some(TrayIconBuilder::new().with_menu(Box::new(menu)).with_icon(icon(false))
                     .with_tooltip("Jiraffe").build().expect("tray"));
+                // JIRAFFE_OPEN_MAP=KEY opens that issue's mind map at start (for demos and testing).
+                if let Ok(key) = std::env::var("JIRAFFE_OPEN_MAP") {
+                    if is_issue_key(&key) { if let Some(m) = open_map_window(elwt, &key, &proxy) { maps.insert(m.window.id(), m); } }
+                }
             }
             tao::event::Event::UserEvent(UserEvent::SignedOut) if !signing_in => {
                 let menu = Menu::new();
@@ -621,14 +636,22 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
             tao::event::Event::WindowEvent { window_id, event: tao::event::WindowEvent::CloseRequested, .. } => {
                 maps.remove(&window_id);
             }
+            tao::event::Event::UserEvent(UserEvent::MapOpen(url)) => {
+                eprintln!("{} map open: {url}", stamp());
+                if let Err(e) = open::that(&url) { eprintln!("{} map open failed: {e}", stamp()); }
+            }
             tao::event::Event::UserEvent(UserEvent::MapIpc(window_id, raw)) => {
-                let Ok(msg) = serde_json::from_str::<MapMsg>(&raw) else { return };
+                let Ok(msg) = serde_json::from_str::<MapMsg>(&raw) else { eprintln!("{} map: bad message", stamp()); return };
+                eprintln!("{} map message: {}{}", stamp(), msg.kind, if msg.key.is_empty() { String::new() } else { format!(" {}", msg.key) });
                 let Some(m) = maps.get(&window_id) else { return };
                 let c = creds.lock().unwrap().clone();
                 match msg.kind.as_str() {
                     "ready" => if let Some(c) = c { fetch_map(c, window_id, m.key.clone(), proxy.clone()); },
                     "expand" if is_issue_key(&msg.key) => if let Some(c) = c { fetch_map(c, window_id, msg.key, proxy.clone()); },
-                    "open" if msg.url.starts_with("https://") => { let _ = open::that(&msg.url); }
+                    "open" if msg.url.starts_with("https://") => {
+                        eprintln!("{} map open: {}", stamp(), msg.url);
+                        let _ = open::that(&msg.url);
+                    }
                     "png" => {
                         use base64::Engine;
                         if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(msg.data.as_bytes()) {
