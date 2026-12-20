@@ -140,6 +140,8 @@ struct Prefs {
     #[serde(default)] poll_minutes: Option<u64>,
     /// Nod the menu bar giraffe when new alerts arrive.
     #[serde(default)] animate: Option<bool>,
+    /// Last key typed into "Show mind map for…".
+    #[serde(default)] last_map_key: String,
 }
 
 const KEEP_CHOICES: &[u64] = &[1, 3, 7, 14, 30];
@@ -271,6 +273,7 @@ else {{ JSON.stringify({{ on: rows.filter((r, i) => boxes[i].state == $.NSContro
         keep_days: Some(keep),
         poll_minutes: Some(poll.clamp(POLL_RANGE.0, POLL_RANGE.1)),
         animate: Some(on.contains("__animate")),
+        last_map_key: p.last_map_key.clone(),
     })
 }
 
@@ -370,6 +373,30 @@ fn edit_filter(creds: Creds, editing: Option<String>, proxy: EventLoopProxy<User
 // ---- mind map window -----------------------------------------------------------------------
 
 const MINDMAP_HTML: &str = include_str!("../assets/mindmap.html");
+
+/// Turns what the user typed (a key in any case, or a Jira link) into an issue key.
+fn parse_issue_key(text: &str) -> Option<String> {
+    let t = text.trim();
+    let candidate = match t.find("/browse/") {
+        Some(i) => t[i + 8..].split(|c: char| c == '/' || c == '?' || c == '#').next().unwrap_or(""),
+        None => t.split('?').next().unwrap_or(""),
+    };
+    let key: String = candidate.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_uppercase();
+    is_issue_key(&key).then_some(key)
+}
+
+/// Asks for an issue key; asks again after an invalid one. None if cancelled.
+fn ask_issue_key(default: &str) -> Option<String> {
+    let mut prompt = "Enter a Jira issue key or link (for example MOBL-58):";
+    let mut value = default.to_string();
+    loop {
+        let answer = tinyfiledialogs::input_box("Jiraffe: show mind map", prompt, &value)?;
+        if answer.trim().is_empty() { return None; }
+        if let Some(k) = parse_issue_key(&answer) { return Some(k); }
+        prompt = "That isn't an issue key. Enter one like MOBL-58, or paste a Jira link:";
+        value = answer;
+    }
+}
 
 fn is_issue_key(k: &str) -> bool {
     let mut parts = k.splitn(2, '-');
@@ -566,6 +593,8 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
     let prefs_item = MenuItem::new("Preferences…", true, None);
     let check_now = MenuItem::new("Check now", true, None);
     let clear_dots = MenuItem::new("Clear all dots", true, None);
+    let map_for = MenuItem::new("Show mind map for…", true, None);
+    let map_for_id = map_for.id().clone();
     let clear_dots_id = clear_dots.id().clone();
     let ids = Ids { check_now: check_now.id().clone(), help: help_item.id().clone(), quit: quit.id().clone(), sign_in: sign_in_item.id().clone(), sign_out: sign_out.id().clone(), switch_site: switch_site.id().clone(), prefs_dialog: prefs_item.id().clone() };
 
@@ -731,7 +760,7 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                 let who = creds.lock().unwrap().as_ref().map(|c| c.site.trim_start_matches("https://").to_string()).unwrap_or_default();
                 let unread = items.iter().any(|i| !state.read.contains_key(&i.id));
                 if unread { let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &clear_dots]); }
-                let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &check_now, &filters_menu, &prefs_item, &help_item, &PredefinedMenuItem::separator(), &MenuItem::new(format!("Site: {who}"), false, None), &switch_site, &sign_out, &quit]);
+                let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &check_now, &map_for, &filters_menu, &prefs_item, &help_item, &PredefinedMenuItem::separator(), &MenuItem::new(format!("Site: {who}"), false, None), &switch_site, &sign_out, &quit]);
                 alerting = unread;
                 current_ids = items.iter().map(|i| i.id.clone()).collect();
                 set_menu(&tray, menu, alerting, format!("Jiraffe: {} item(s)", items.len()));
@@ -830,7 +859,16 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                 if let Some(t) = &tray { let _ = t.set_tooltip(Some(format!("Jiraffe: can't reach Jira ({e})"))); }
             }
             tao::event::Event::UserEvent(UserEvent::Menu(e)) => {
-                if e.id == clear_dots_id {
+                if e.id == map_for_id {
+                    if let Some(key) = ask_issue_key(&prefs.last_map_key) {
+                        prefs.last_map_key = key.clone();
+                        save_prefs(&prefs);
+                        match maps.values().find(|m| m.key == key) {
+                            Some(m) => m.window.set_focus(),
+                            None => if let Some(m) = open_map_window(elwt, &key, &proxy) { maps.insert(m.window.id(), m); },
+                        }
+                    }
+                } else if e.id == clear_dots_id {
                     let now = stamp();
                     for id in &current_ids { state.read.insert(id.clone(), now); }
                     save_state(&state);
