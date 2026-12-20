@@ -6,6 +6,13 @@ modules:
       resolver:
         function: connect-resolver
       title: Jiraffe
+  jira:adminPage:
+    - key: jiraffe-admin
+      resource: admin-ui
+      render: native
+      resolver:
+        function: connect-resolver
+      title: Jiraffe settings
   webtrigger:
     - key: attention-feed
       function: feed
@@ -32,6 +39,8 @@ modules:
 resources:
   - key: connect-ui
     path: src/frontend/index.jsx
+  - key: admin-ui
+    path: src/frontend/admin.jsx
 app:
   runtime:
     name: nodejs22.x

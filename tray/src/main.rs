@@ -54,7 +54,43 @@ fn register_login_item() {
     if std::fs::write(&path, plist).is_ok() { eprintln!("{} start at login: {exe}", stamp()); }
 }
 
-fn broker_url() -> String { std::env::var("JIRAFFE_BROKER_URL").unwrap_or_else(|_| DEFAULT_BROKER.to_string()) }
+/// The server a site's trays sign in through: JIRAFFE_BROKER_URL (testing), else the address
+/// saved for that site, else the built-in development server.
+fn broker_url(site: &str) -> String {
+    std::env::var("JIRAFFE_BROKER_URL").ok()
+        .or_else(|| load_prefs().servers.get(site).cloned())
+        .unwrap_or_else(|| DEFAULT_BROKER.to_string())
+}
+
+/// Checks a pasted server address: it must be a Forge web trigger that answers like Jiraffe.
+fn check_server(text: &str) -> Result<String, String> {
+    let url = text.trim().trim_end_matches('/').split('?').next().unwrap_or("").to_string();
+    let host = url.strip_prefix("https://").and_then(|r| r.split('/').next()).unwrap_or("");
+    let forge = host.ends_with(".atlassian-dev.net") || host.ends_with(".atlassian.app");
+    if !forge || !url.contains("/x1/") {
+        return Err("That isn't a Jiraffe server address. Ask your Jira admin: it's shown under Apps › Jiraffe settings and starts with https://.".into());
+    }
+    // A Jiraffe server answers an unknown sign-in request with 410 Gone.
+    match ureq::post(&format!("{url}?op=poll")).set("Authorization", "Bearer jrd_check").timeout(Duration::from_secs(20)).call() {
+        Err(ureq::Error::Status(410, _)) => Ok(url),
+        Err(ureq::Error::Transport(e)) => Err(format!("Couldn't reach that server: {e}")),
+        _ => Err("That address answered, but not like a Jiraffe server. Check it with your Jira admin.".into()),
+    }
+}
+
+/// Asks for the server address for a site, re-asking until it checks out. None if cancelled.
+fn ask_server(site: &str, default: &str) -> Option<String> {
+    let mut prompt = format!("Paste the Jiraffe server address for {site}.\nYour Jira admin finds it under Apps › Jiraffe settings.");
+    let mut value = default.to_string();
+    loop {
+        let answer = tinyfiledialogs::input_box("Jiraffe: server address", &prompt, &value)?;
+        if answer.trim().is_empty() { return None; }
+        match check_server(&answer) {
+            Ok(url) => return Some(url),
+            Err(e) => { prompt = e; value = answer; }
+        }
+    }
+}
 
 /// Asks which Jira site to use. Accepts "acme", "acme.atlassian.net" or a full URL.
 fn ask_site(default: &str) -> Option<String> {
@@ -118,7 +154,7 @@ struct Poll { token: Option<String>, feed: Option<String>, site: Option<String> 
 fn sign_in(proxy: EventLoopProxy<UserEvent>, site: String) {
     std::thread::spawn(move || {
         let result = (|| -> Result<Creds, String> {
-            let broker = broker_url();
+            let broker = broker_url(&site);
             let label = format!("{} ({})", gethostname::gethostname().to_string_lossy(), std::env::consts::OS);
             let st: Start = ureq::post(&format!("{broker}?op=start"))
                 .send_json(serde_json::json!({ "label": label, "site": site }))
@@ -177,6 +213,8 @@ struct Prefs {
     #[serde(default)] animate: Option<bool>,
     /// Last key typed into "Show mind map for…".
     #[serde(default)] last_map_key: String,
+    /// Jiraffe server address for each Jira site (host name -> web trigger URL).
+    #[serde(default)] servers: HashMap<String, String>,
 }
 
 const KEEP_CHOICES: &[u64] = &[1, 3, 7, 14, 30];
@@ -238,7 +276,7 @@ fn save_prefs(p: &Prefs) {
 /// Built with JavaScript for Automation (Cocoa bridge), so no extra GUI toolkit is needed.
 /// Returns None if cancelled.
 #[cfg(target_os = "macos")]
-fn prefs_dialog(p: &Prefs) -> Option<Prefs> {
+fn prefs_dialog(p: &Prefs, site: &str) -> Option<Prefs> {
     let rows: Vec<serde_json::Value> = KINDS.iter().map(|(k, l)| serde_json::json!([k, l, p.wants(k)]))
         .chain([serde_json::json!(["__animate", "Animate the menu bar icon for new alerts", p.animate()]), serde_json::json!(["__related", RELATED_LABEL, !p.hide_related])]).collect();
     let script = format!(r#"
@@ -253,7 +291,7 @@ if (ic && !ic.isNil()) alert.icon = ic;
 alert.informativeText = 'Notify me about:';
 alert.addButtonWithTitle('Save');
 alert.addButtonWithTitle('Cancel');
-const h = 24, w = 340, gap = 10, keepH = 70;
+const h = 24, w = 380, gap = 10, keepH = 104;
 const total = rows.length * h + gap + keepH;
 const view = $.NSView.alloc.initWithFrame($.NSMakeRect(0, 0, w, total));
 const boxes = rows.map((r, i) => {{
@@ -268,30 +306,41 @@ const boxes = rows.map((r, i) => {{
 }});
 // "Check for notifications every N minutes".
 const pl = $.NSTextField.labelWithString('Check for notifications every');
-pl.frame = $.NSMakeRect(0, 40, 190, 20);
+pl.frame = $.NSMakeRect(0, 74, 190, 20);
 view.addSubview(pl);
-const poll = $.NSTextField.alloc.initWithFrame($.NSMakeRect(192, 38, 44, 24));
+const poll = $.NSTextField.alloc.initWithFrame($.NSMakeRect(192, 72, 44, 24));
 poll.stringValue = String({poll});
 poll.alignment = $.NSTextAlignmentRight;
 view.addSubview(poll);
 const pu = $.NSTextField.labelWithString('minutes');
-pu.frame = $.NSMakeRect(242, 40, 90, 20);
+pu.frame = $.NSMakeRect(242, 74, 90, 20);
 view.addSubview(pu);
 // "Delete alerts after" pop-up at the bottom.
 const label = $.NSTextField.labelWithString('Delete alerts after:');
-label.frame = $.NSMakeRect(0, 6, 140, 20);
+label.frame = $.NSMakeRect(0, 40, 140, 20);
 view.addSubview(label);
-const pop = $.NSPopUpButton.alloc.initWithFramePullsDown($.NSMakeRect(140, 2, 120, 26), false);
+const pop = $.NSPopUpButton.alloc.initWithFramePullsDown($.NSMakeRect(140, 36, 120, 26), false);
 const choices = {choices};
 choices.forEach(d => pop.addItemWithTitle(d === 1 ? '1 day' : d + ' days'));
 pop.selectItemAtIndex(Math.max(0, choices.indexOf({keep})));
 view.addSubview(pop);
+// Server address for the signed-in site (where its trays sign in).
+const sl = $.NSTextField.labelWithString('Server address:');
+sl.frame = $.NSMakeRect(0, 6, 110, 20);
+view.addSubview(sl);
+const server = $.NSTextField.alloc.initWithFrame($.NSMakeRect(112, 2, w - 112, 24));
+server.stringValue = {server};
+server.placeholderString = 'Sign in first';
+server.enabled = {has_site};
+server.toolTip = 'From your Jira admin: Apps › Jiraffe settings';
+view.addSubview(server);
 alert.accessoryView = view;
 app.activateIgnoringOtherApps(true);
 alert.window.level = $.NSFloatingWindowLevel;
 if (alert.runModal != $.NSAlertFirstButtonReturn) {{ '__cancel__'; }}
-else {{ JSON.stringify({{ on: rows.filter((r, i) => boxes[i].state == $.NSControlStateValueOn).map(r => r[0]), keep: choices[pop.indexOfSelectedItem], poll: Math.min({pmax}, Math.max({pmin}, parseInt(poll.stringValue.js, 10) || {pdef})) }}); }}
+else {{ JSON.stringify({{ on: rows.filter((r, i) => boxes[i].state == $.NSControlStateValueOn).map(r => r[0]), keep: choices[pop.indexOfSelectedItem], server: server.stringValue.js, poll: Math.min({pmax}, Math.max({pmin}, parseInt(poll.stringValue.js, 10) || {pdef})) }}); }}
 "#, rows = serde_json::Value::Array(rows), choices = serde_json::json!(KEEP_CHOICES), keep = p.keep_days(), poll = p.poll_minutes(), pmin = POLL_RANGE.0, pmax = POLL_RANGE.1, pdef = DEFAULT_POLL_MINUTES,
+        server = serde_json::json!(if site.is_empty() { String::new() } else { broker_url(site) }), has_site = !site.is_empty(),
         icon = serde_json::json!(icon_path()));
     let out = std::process::Command::new("osascript").args(["-l", "JavaScript", "-e", &script]).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -300,8 +349,8 @@ else {{ JSON.stringify({{ on: rows.filter((r, i) => boxes[i].state == $.NSContro
         return None;
     }
     #[derive(Deserialize)]
-    struct Answer { on: HashSet<String>, keep: u64, poll: u64 }
-    let Answer { on, keep, poll } = serde_json::from_str(&text).ok()?;
+    struct Answer { on: HashSet<String>, keep: u64, poll: u64, #[serde(default)] server: String }
+    let Answer { on, keep, poll, server } = serde_json::from_str(&text).ok()?;
     Some(Prefs {
         off: KINDS.iter().filter(|(k, _)| !on.contains(*k)).map(|(k, _)| k.to_string()).collect(),
         hide_related: !on.contains("__related"),
@@ -309,11 +358,22 @@ else {{ JSON.stringify({{ on: rows.filter((r, i) => boxes[i].state == $.NSContro
         poll_minutes: Some(poll.clamp(POLL_RANGE.0, POLL_RANGE.1)),
         animate: Some(on.contains("__animate")),
         last_map_key: p.last_map_key.clone(),
+        servers: {
+            let mut m = p.servers.clone();
+            let server = server.trim();
+            if !site.is_empty() && !server.is_empty() && server != broker_url(site) {
+                match check_server(server) {
+                    Ok(url) => { m.insert(site.to_string(), url); }
+                    Err(e) => notify("Jiraffe: server address not changed", &e),
+                }
+            }
+            m
+        },
     })
 }
 
 #[cfg(not(target_os = "macos"))]
-fn prefs_dialog(_: &Prefs) -> Option<Prefs> { None } // Windows: use the Preferences submenu checkboxes for now.
+fn prefs_dialog(_: &Prefs, _: &str) -> Option<Prefs> { None } // Windows: use the Preferences submenu checkboxes for now.
 
 // ---- custom JQL filters ------------------------------------------------------------------
 
@@ -923,10 +983,19 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                     if !signing_in {
                         let last = load_creds().map(|c| c.site.trim_start_matches("https://").to_string())
                             .filter(|s| !s.is_empty()).unwrap_or_else(|| "one-atlas-eiee.atlassian.net".into());
-                        if let Some(site) = ask_site(&last) { signing_in = true; sign_in(proxy.clone(), site); }
+                        if let Some(site) = ask_site(&last) {
+                            let current = broker_url(&site);
+                            if let Some(server) = ask_server(&site, &current) {
+                                prefs.servers.insert(site.clone(), server);
+                                save_prefs(&prefs);
+                                signing_in = true;
+                                sign_in(proxy.clone(), site);
+                            }
+                        }
                     }
                 } else if e.id == ids.prefs_dialog {
-                    if let Some(p) = prefs_dialog(&prefs) { prefs = p; save_prefs(&prefs); }
+                    let site = creds.lock().unwrap().as_ref().map(|c| c.site.trim_start_matches("https://").trim_end_matches('/').to_string()).unwrap_or_default();
+                    if let Some(p) = prefs_dialog(&prefs, &site) { prefs = p; save_prefs(&prefs); }
                     let _ = wake.send(());
                 } else if let Some((_, a)) = actions.iter().find(|(id, _)| *id == e.id) {
                     let read_id = match a { Action::Pin(id) | Action::Unpin(id) | Action::Delete(id) | Action::Map(id, _) | Action::Open(id, _) => id.clone() };

@@ -54,11 +54,15 @@
 <ol>
   <li>Click the giraffe in the menu bar and choose <b>Sign in…</b>.</li>
   <li>Type your Jira site, for example <code>acme</code> or <code>acme.atlassian.net</code>, and press OK.</li>
+  <li>Paste the <b>server address</b> for that site and press OK. Your Jira admin finds it in Jira under <b>Apps › Jiraffe settings</b>; it starts with <code>https://</code>. Jiraffe remembers it for that site, so you only paste it once.</li>
   <li>Your browser opens Jira. Log in the way you normally do (password, SSO or passkey).</li>
   <li>Jira shows a short code such as <code>ABCD-1234</code>. Check it matches the code Jiraffe shows, then click <b>Approve</b>.</li>
   <li>Jiraffe says <i>Signed in</i> and starts checking.</li>
 </ol>
 <p>The Jiraffe app must be installed on your Jira site by an admin first. If sign-in says the site isn't set up, ask your Jira admin to install Jiraffe.</p>
+<h3>Server address</h3>
+<p>Each Jira site's copy of Jiraffe has its own server address. Jiraffe only accepts Atlassian Forge addresses (ending in <code>atlassian-dev.net</code> or <code>atlassian.app</code>) and checks that the address answers like Jiraffe before saving it. If your admin reinstalls Jiraffe, the address changes: paste the new one into <b>Server address</b> in Preferences, then sign in again.</p>
+<p><b>For Jira admins:</b> after installing the Jiraffe app, open <b>Apps › Manage apps › Jiraffe settings</b> (or search for "Jiraffe settings" in Jira's app administration) and share the address shown there with your team.</p>
 <h3>Staying signed in</h3>
 <p>You sign in once per Mac. Jiraffe keeps a device key in your macOS Keychain, so it stays signed in after restarts. Jiraffe starts automatically when you log in to your Mac.</p>
 <h3>The keychain prompt</h3>
@@ -131,6 +135,7 @@
   <li><b>Show related work</b>: shows or hides the Related submenus.</li>
   <li><b>Check for notifications every … minutes</b>: how often Jiraffe checks, from 1 to 60 minutes (default 5). Out-of-range numbers are set to the nearest limit.</li>
   <li><b>Delete alerts after</b>: how many days alerts are kept.</li>
+  <li><b>Server address</b>: the Jiraffe server for the site you're signed in to. Change it only if your Jira admin gives you a new one.</li>
 </ul>
 <p>Click <b>Save</b> to apply. Changes take effect at once. Preferences are saved on your Mac in <code>~/Library/Application Support/Jiraffe/prefs.json</code>.</p>
 </section>

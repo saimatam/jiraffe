@@ -99,7 +99,15 @@ export async function brokerOp(op, body) {
 
 // ---------------- approving site (resolver) ----------------
 
+// The address Jiraffe trays sign in through: the shared broker if one is configured,
+// otherwise this installation's own web trigger.
+export async function serverAddress() {
+  return process.env.BROKER_URL || webTrigger.getUrl('attention-feed');
+}
+
 async function callBroker(op, body) {
+  // No shared broker: this installation is its own broker, so call it directly.
+  if (!process.env.BROKER_URL) return brokerOp(op, body);
   const res = await fetch(`${process.env.BROKER_URL}?op=${op}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

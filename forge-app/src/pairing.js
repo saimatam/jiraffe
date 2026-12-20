@@ -1,6 +1,6 @@
 import Resolver from '@forge/resolver';
 import { listDevices, revokeDevice } from './tokens.js';
-import { lookup, decide } from './signin.js';
+import { lookup, decide, serverAddress } from './signin.js';
 
 const resolver = new Resolver();
 
@@ -11,5 +11,7 @@ resolver.define('approve', async ({ payload, context }) => decide(payload?.code,
 resolver.define('deny', async ({ payload, context }) => decide(payload?.code, context.accountId, false));
 resolver.define('revokeDevice', async ({ payload, context }) =>
   revokeDevice(context.accountId, String(payload?.id ?? '')));
+
+resolver.define('serverAddress', async () => serverAddress());
 
 export const handler = resolver.getDefinitions();
