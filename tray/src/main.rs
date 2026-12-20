@@ -19,6 +19,41 @@ const KEYCHAIN_USER: &str = "pairing";
 /// The Forge web trigger that brokers sign-in for every site. Override with JIRAFFE_BROKER_URL.
 const DEFAULT_BROKER: &str = "https://f36243e8-874b-427c-8d20-cb4ae07b05ab.hello.atlassian-dev.net/x1/91IN7RSEZ-UABV5wcxjLt2bs4-0";
 
+/// The large icon for dialogs: inside Jiraffe.app when packaged, else in the source tree.
+fn icon_path() -> String {
+    std::env::current_exe().ok()
+        .and_then(|e| e.parent()?.parent().map(|c| c.join("Resources/giraffe-1024.png")))
+        .filter(|p| p.exists())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/assets/giraffe-1024.png").to_string())
+}
+
+/// When running from Jiraffe.app, make it start at login: point the LaunchAgent at this app.
+#[cfg(target_os = "macos")]
+fn register_login_item() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let exe = exe.to_string_lossy().into_owned();
+    // Not from the disk image or a translocated copy: only from where the user installed it.
+    if !exe.contains(".app/Contents/MacOS/") || exe.starts_with("/Volumes/") || exe.contains("/AppTranslocation/") { return; }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let path = std::path::PathBuf::from(&home).join("Library/LaunchAgents/com.jiraffe.tray.plist");
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;");
+    let plist = format!(r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.jiraffe.tray</string>
+  <key>ProgramArguments</key><array><string>{}</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>StandardErrorPath</key><string>{}/Library/Logs/jiraffe.log</string>
+</dict></plist>
+"#, esc(&exe), esc(&home));
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(plist.as_str()) { return; }
+    if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
+    if std::fs::write(&path, plist).is_ok() { eprintln!("{} start at login: {exe}", stamp()); }
+}
+
 fn broker_url() -> String { std::env::var("JIRAFFE_BROKER_URL").unwrap_or_else(|_| DEFAULT_BROKER.to_string()) }
 
 /// Asks which Jira site to use. Accepts "acme", "acme.atlassian.net" or a full URL.
@@ -257,7 +292,7 @@ alert.window.level = $.NSFloatingWindowLevel;
 if (alert.runModal != $.NSAlertFirstButtonReturn) {{ '__cancel__'; }}
 else {{ JSON.stringify({{ on: rows.filter((r, i) => boxes[i].state == $.NSControlStateValueOn).map(r => r[0]), keep: choices[pop.indexOfSelectedItem], poll: Math.min({pmax}, Math.max({pmin}, parseInt(poll.stringValue.js, 10) || {pdef})) }}); }}
 "#, rows = serde_json::Value::Array(rows), choices = serde_json::json!(KEEP_CHOICES), keep = p.keep_days(), poll = p.poll_minutes(), pmin = POLL_RANGE.0, pmax = POLL_RANGE.1, pdef = DEFAULT_POLL_MINUTES,
-        icon = serde_json::json!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/giraffe-1024.png")));
+        icon = serde_json::json!(icon_path()));
     let out = std::process::Command::new("osascript").args(["-l", "JavaScript", "-e", &script]).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !out.status.success() || text == "__cancel__" {
@@ -319,7 +354,7 @@ struct EditorResult { action: String, #[serde(default)] error: Option<String>, #
 
 /// Opens the native filter editor window and waits for it to close.
 fn run_filter_editor(meta: &serde_json::Value, filter: Option<&Filter>, error: Option<&str>) -> Option<EditorResult> {
-    let icon = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/giraffe-1024.png");
+    let icon = icon_path();
     let input = serde_json::json!({ "meta": meta, "filter": filter, "error": error, "icon": icon });
     let script = format!("const INPUT = {input};\n{FILTER_EDITOR_JS}");
     let out = std::process::Command::new("osascript").args(["-l", "JavaScript", "-e", &script]).output().ok()?;
@@ -561,6 +596,8 @@ fn icon_frame(frame: usize, alert: bool) -> Icon {
 // ---- app -------------------------------------------------------------------------------
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    register_login_item();
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     #[cfg(target_os = "macos")]
     {
