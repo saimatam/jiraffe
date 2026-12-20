@@ -58,7 +58,7 @@ struct Feed { site: Option<String>, items: Vec<Item> }
 
 enum FetchError { SignedOut, Other(String) }
 
-enum UserEvent { Filters(Vec<Filter>), Feed(Feed), SignedOut, Error(String), Menu(MenuEvent), SignInCode(String), SignInDone(Result<Creds, String>) }
+enum UserEvent { MapIpc(tao::window::WindowId, String), MapData(tao::window::WindowId, String, String), Filters(Vec<Filter>), Feed(Feed), SignedOut, Error(String), Menu(MenuEvent), SignInCode(String), SignInDone(Result<Creds, String>) }
 
 // ---- credentials -----------------------------------------------------------------------
 
@@ -168,7 +168,7 @@ fn save_state(st: &AlertState) {
     let _ = std::fs::write(path, serde_json::to_string(st).unwrap());
 }
 
-enum Action { Pin(String), Unpin(String), Delete(String) }
+enum Action { Pin(String), Unpin(String), Delete(String), Map(String) }
 
 fn prefs_path() -> std::path::PathBuf {
     #[cfg(target_os = "windows")]
@@ -345,6 +345,51 @@ fn edit_filter(creds: Creds, editing: Option<String>, proxy: EventLoopProxy<User
     });
 }
 
+// ---- mind map window -----------------------------------------------------------------------
+
+const MINDMAP_HTML: &str = include_str!("../assets/mindmap.html");
+
+fn is_issue_key(k: &str) -> bool {
+    let mut parts = k.splitn(2, '-');
+    let (p, n) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+    !p.is_empty() && p.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && p.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Fetches the mind map data for one issue on a background thread and hands it to the window.
+fn fetch_map(creds: Creds, window: tao::window::WindowId, key: String, proxy: EventLoopProxy<UserEvent>) {
+    std::thread::spawn(move || {
+        let url = format!("{}&key={}", op_url(&creds, "mindmap"), key);
+        let body = match ureq::get(&url).set("Authorization", &format!("Bearer {}", creds.token)).timeout(Duration::from_secs(60)).call() {
+            Ok(r) => r.into_string().unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }).to_string()),
+            Err(ureq::Error::Status(_, r)) => r.into_string().unwrap_or_default(),
+            Err(e) => serde_json::json!({ "error": format!("Couldn't reach Jiraffe: {e}") }).to_string(),
+        };
+        let _ = proxy.send_event(UserEvent::MapData(window, key, body));
+    });
+}
+
+struct MapWindow { window: tao::window::Window, view: wry::WebView, key: String }
+
+fn open_map_window(elwt: &tao::event_loop::EventLoopWindowTarget<UserEvent>, key: &str, proxy: &EventLoopProxy<UserEvent>) -> Option<MapWindow> {
+    let window = tao::window::WindowBuilder::new()
+        .with_title(format!("Jiraffe · {key} mind map"))
+        .with_inner_size(tao::dpi::LogicalSize::new(1200.0, 800.0))
+        .build(elwt).ok()?;
+    let id = window.id();
+    let p = proxy.clone();
+    let view = wry::WebViewBuilder::new()
+        .with_html(MINDMAP_HTML)
+        .with_ipc_handler(move |req: wry::http::Request<String>| { let _ = p.send_event(UserEvent::MapIpc(id, req.into_body())); })
+        .build(&window).map_err(|e| eprintln!("{} map window: {e}", stamp())).ok()?;
+    window.set_focus();
+    Some(MapWindow { window, view, key: key.to_string() })
+}
+
+#[derive(Deserialize)]
+struct MapMsg { #[serde(rename = "type")] kind: String, #[serde(default)] url: String, #[serde(default)] key: String, #[serde(default)] data: String }
+
 // ---- polling ---------------------------------------------------------------------------
 
 fn fetch(c: &Creds) -> Result<Feed, FetchError> {
@@ -449,7 +494,8 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
     let mut links: Vec<(MenuId, String)> = vec![];
     let mut signing_in = false;
 
-    event_loop.run(move |event, _, control_flow| {
+    let mut maps: HashMap<tao::window::WindowId, MapWindow> = HashMap::new();
+    event_loop.run(move |event, elwt, control_flow| {
         *control_flow = ControlFlow::Wait;
         let set_menu = |tray: &Option<tray_icon::TrayIcon>, menu: Menu, alert: bool, tip: String| {
             if let Some(t) = tray {
@@ -533,6 +579,11 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                         let del = MenuItem::new("Delete", true, None);
                         actions.push((del.id().clone(), Action::Delete(i.id.clone())));
                         let _ = sub.append_items(&[&open, &pin, &del]);
+                        if is_issue_key(&i.key) {
+                            let mm = MenuItem::new("Show mind map…", true, None);
+                            actions.push((mm.id().clone(), Action::Map(i.key.clone())));
+                            let _ = sub.append(&mm);
+                        }
                         {
                             if !i.related.is_empty() {
                                 let _ = sub.append_items(&[&PredefinedMenuItem::separator(), &MenuItem::new("Related", false, None)]);
@@ -566,6 +617,38 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                 let who = creds.lock().unwrap().as_ref().map(|c| c.site.trim_start_matches("https://").to_string()).unwrap_or_default();
                 let _ = menu.append_items(&[&PredefinedMenuItem::separator(), &filters_menu, &prefs_item, &PredefinedMenuItem::separator(), &MenuItem::new(format!("Site: {who}"), false, None), &switch_site, &sign_out, &quit]);
                 set_menu(&tray, menu, !items.is_empty(), format!("Jiraffe: {} item(s)", items.len()));
+            }
+            tao::event::Event::WindowEvent { window_id, event: tao::event::WindowEvent::CloseRequested, .. } => {
+                maps.remove(&window_id);
+            }
+            tao::event::Event::UserEvent(UserEvent::MapIpc(window_id, raw)) => {
+                let Ok(msg) = serde_json::from_str::<MapMsg>(&raw) else { return };
+                let Some(m) = maps.get(&window_id) else { return };
+                let c = creds.lock().unwrap().clone();
+                match msg.kind.as_str() {
+                    "ready" => if let Some(c) = c { fetch_map(c, window_id, m.key.clone(), proxy.clone()); },
+                    "expand" if is_issue_key(&msg.key) => if let Some(c) = c { fetch_map(c, window_id, msg.key, proxy.clone()); },
+                    "open" if msg.url.starts_with("https://") => { let _ = open::that(&msg.url); }
+                    "png" => {
+                        use base64::Engine;
+                        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(msg.data.as_bytes()) {
+                            let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                                .join("Desktop").join(format!("{}-mind-map.png", m.key));
+                            match std::fs::write(&path, bytes) {
+                                Ok(()) => { notify("Jiraffe", &format!("Saved {}", path.display())); let _ = open::that(&path); }
+                                Err(e) => notify("Jiraffe: couldn't save the picture", &e.to_string()),
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            tao::event::Event::UserEvent(UserEvent::MapData(window_id, key, body)) => {
+                if let Some(m) = maps.get(&window_id) {
+                    let key_js = serde_json::to_string(&key).unwrap();
+                    let body_js = if serde_json::from_str::<serde_json::Value>(&body).is_ok() { body } else { serde_json::json!({ "error": "Unexpected answer from Jiraffe." }).to_string() };
+                    let _ = m.view.evaluate_script(&format!("window.jiraffeMap({key_js}, {body_js});"));
+                }
             }
             tao::event::Event::UserEvent(UserEvent::Filters(list)) => {
                 // Rebuild "My JQL filters": one entry per filter (click to edit), then "New filter…".
@@ -626,6 +709,12 @@ fn run(event_loop: tao::event_loop::EventLoop<UserEvent>) {
                         }
                         Action::Unpin(id) => { state.pinned.remove(id); }
                         Action::Delete(id) => { state.pinned.remove(id); state.deleted.insert(id.clone(), stamp()); }
+                        Action::Map(key) => {
+                            // Reuse an open window for the same issue.
+                            if let Some(m) = maps.values().find(|m| &m.key == key) { m.window.set_focus(); return; }
+                            if let Some(m) = open_map_window(elwt, key, &proxy) { maps.insert(m.window.id(), m); }
+                            return;
+                        }
                     }
                     save_state(&state);
                     if let Some(f) = &last_feed { let _ = proxy.send_event(UserEvent::Feed(f.clone())); }

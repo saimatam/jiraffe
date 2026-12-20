@@ -4,6 +4,7 @@ import { start, poll, brokerOp } from './signin.js';
 import { jiraMentions } from './mentions.js';
 import { related } from './related.js';
 import { getFilters, saveFilters, filterItems, filterMeta } from './filters.js';
+import { mindMap } from './mindmap.js';
 export { onMention } from './mentions.js';
 export { onIssueUpdated } from './relchanges.js';
 import { refreshRelations, checkPageEdits, relatedAlerts } from './relchanges.js';
@@ -89,6 +90,13 @@ export const feed = async (req) => {
   if (!accountId) return json(401, { error: 'not signed in' });
 
   if (op(req) === 'filterMeta') return json(200, await filterMeta(accountId));
+  if (op(req) === 'mindmap') {
+    const info = await api.asApp().requestJira(route`/rest/api/3/serverInfo`);
+    const base = info.ok ? (await info.json()).baseUrl : '';
+    const k = req.queryParameters?.key;
+    const r = await mindMap(accountId, Array.isArray(k) ? k[0] : k, base);
+    return json(r.error ? 400 : 200, r);
+  }
   if (op(req) === 'filters') {
     if (req.method !== 'POST') return json(200, { filters: await getFilters(accountId) });
     let body = {};
