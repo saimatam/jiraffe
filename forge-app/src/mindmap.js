@@ -20,12 +20,38 @@ const GRAPH_QUERY = `query jiraffe_mindMap($id: ID!) {
 const cloudId = () => getAppContext().installation?.contexts?.find((c) => c.cloudId)?.cloudId;
 const graphNodes = (conn) => (conn?.edges ?? []).map((e) => e?.node).filter(Boolean);
 
-const branch = (id, label, items, error) => ({
+// Where a branch's "open the whole list" link goes, for each code host.
+// GitHub, Bitbucket and GitLab all match the issue key in titles and branch names.
+function codeSearches(prs, key) {
+  const repos = new Map();
+  for (const pr of prs) {
+    const u = pr.url ?? '';
+    let m;
+    if ((m = u.match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\//))) {
+      repos.set(`github:${m[1]}/${m[2]}`, { host: 'github', owner: m[1], name: `${m[1]}/${m[2]}`, url: `https://github.com/${m[1]}/${m[2]}/pulls?q=${encodeURIComponent(`is:pr ${key}`)}` });
+    } else if ((m = u.match(/^https:\/\/bitbucket\.org\/([^/]+)\/([^/]+)\/pull-requests\//))) {
+      repos.set(`bitbucket:${m[1]}/${m[2]}`, { host: 'bitbucket', name: `${m[1]}/${m[2]}`, url: `https://bitbucket.org/${m[1]}/${m[2]}/pull-requests/?query=${encodeURIComponent(key)}` });
+    } else if ((m = u.match(/^(https:\/\/[^/]*gitlab[^/]*\/.+?)\/-\/merge_requests\//))) {
+      repos.set(`gitlab:${m[1]}`, { host: 'gitlab', name: m[1].replace(/^https:\/\/[^/]+\//, ''), url: `${m[1]}/-/merge_requests?search=${encodeURIComponent(key)}` });
+    }
+  }
+  const list = [...repos.values()];
+  // Several GitHub repositories under one owner: one cross-repository search instead.
+  const gh = list.filter((x) => x.host === 'github');
+  if (gh.length > 1 && new Set(gh.map((x) => x.owner)).size === 1) {
+    return [{ name: `${gh[0].owner} (all repositories)`, url: `https://github.com/pulls?q=${encodeURIComponent(`is:pr ${key} org:${gh[0].owner}`)}` },
+      ...list.filter((x) => x.host !== 'github').map(({ name, url }) => ({ name, url }))];
+  }
+  return list.map(({ name, url }) => ({ name, url }));
+}
+
+const branch = (id, label, items, error, open = []) => ({
   id, label,
   state: error ? 'unavailable' : items.length ? 'ok' : 'none',
   reason: error || (items.length ? null : `No ${label.toLowerCase()}`),
   items: items.slice(0, MAX),
   more: Math.max(0, items.length - MAX),
+  open, // links that show the whole list (a Jira search or a code host's pull request list)
 });
 
 const issueItem = (site, i, relation) => ({
@@ -39,7 +65,7 @@ const issueItem = (site, i, relation) => ({
 
 export async function mindMap(accountId, issueKey, site) {
   if (!/^[A-Z][A-Z0-9_]*-\d+$/.test(issueKey ?? '')) return { error: 'Not a Jira issue key.' };
-  const cacheKey = `mindmap:v1:${accountId}:${issueKey}`;
+  const cacheKey = `mindmap:v2:${accountId}:${issueKey}`;
   const cached = await kvs.get(cacheKey);
   if (cached && Date.now() < cached.expires) return cached.map;
 
@@ -99,10 +125,12 @@ export async function mindMap(accountId, issueKey, site) {
     issue: { key: issue.key, summary: f.summary ?? '', status: f.status?.name ?? null, url: `${site}/browse/${issue.key}` },
     branches: [
       branch('parent', 'Parent', f.parent ? [issueItem(site, f.parent)] : []),
-      branch('children', 'Child issues', kids, kidsErr),
-      branch('links', 'Linked issues', linked),
+      branch('children', 'Child issues', kids, kidsErr,
+        [{ name: 'Jira', url: `${site}/issues/?jql=${encodeURIComponent(`parent = ${issue.key} ORDER BY created ASC`)}` }]),
+      branch('links', 'Linked issues', linked, null,
+        [{ name: 'Jira', url: `${site}/issues/?jql=${encodeURIComponent(`issue in linkedIssues(${issue.key})`)}` }]),
       branch('confluence', 'Confluence pages', pageList, pagesErr),
-      branch('prs', 'Pull requests', g.prs, g.err),
+      branch('prs', 'Pull requests', g.prs, g.err, codeSearches(g.prs, issue.key)),
       branch('goals', 'Goals', g.goals, g.err),
     ],
   };
