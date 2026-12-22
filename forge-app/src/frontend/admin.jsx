@@ -15,7 +15,7 @@ const App = () => {
       </Box>
       <Text>Select the address and press ⌘C (Ctrl+C on Windows) to copy it.</Text>
       <SectionMessage appearance="information" title="If you reinstall Jiraffe">
-        <Text>Reinstalling the app gives this site a new address. People then choose Preferences… › Change server… in Jiraffe and paste the new one.</Text>
+        <Text>Reinstalling the app gives this site a new address. People then paste the new one into Server address in Jiraffe's Preferences, and sign in again.</Text>
       </SectionMessage>
     </Stack>
   );
