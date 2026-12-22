@@ -1,7 +1,8 @@
 #!/bin/bash
 # Builds Jiraffe.app and Jiraffe.dmg in tray/dist.
-# Set SIGN_ID to a "Developer ID Application: …" identity to sign for distribution;
-# without it the app is signed ad hoc (fine on this Mac, warned about elsewhere).
+# For distribution:
+#   SIGN_ID="Developer ID Application: Enablor Inc (RWU5U3CGSM)" NOTARY_PROFILE=Jiraffe ./package.sh
+# signs, notarizes and staples. Without SIGN_ID the app is signed ad hoc (fine on this Mac only).
 set -euo pipefail
 cd "$(dirname "$0")"
 VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
@@ -49,7 +50,12 @@ STAGE=dist/dmg; mkdir -p "$STAGE"; cp -R "$APP" "$STAGE/"; ln -s /Applications "
 hdiutil create -quiet -volname "Jiraffe" -srcfolder "$STAGE" -ov -format UDZO "dist/Jiraffe-$VERSION.dmg"
 rm -rf "$STAGE"
 if [ -n "${SIGN_ID:-}" ]; then codesign --sign "$SIGN_ID" "dist/Jiraffe-$VERSION.dmg"; fi
+# Notarize when a notarytool keychain profile is given (NOTARY_PROFILE=Jiraffe), then staple
+# Apple's ticket to the disk image and the app so they open without warnings, even offline.
+if [ -n "${SIGN_ID:-}" ] && [ -n "${NOTARY_PROFILE:-}" ]; then
+  xcrun notarytool submit "dist/Jiraffe-$VERSION.dmg" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun stapler staple "dist/Jiraffe-$VERSION.dmg"
+  xcrun stapler staple "$APP"
+  spctl -a -vv "$APP"
+fi
 echo "Built $APP and dist/Jiraffe-$VERSION.dmg"
-# To notarize (needs an Apple Developer account):
-#   xcrun notarytool submit dist/Jiraffe-$VERSION.dmg --keychain-profile <profile> --wait
-#   xcrun stapler staple dist/Jiraffe-$VERSION.dmg
